@@ -189,6 +189,7 @@ export default {
     const upstreamOrigin = (env.UPSTREAM_ORIGIN || '').replace(/\/+$/, '');
     const publicOrigin = (env.PUBLIC_ORIGIN || '').replace(/\/+$/, '');
     const cleanSubPrefix = env.CLEAN_SUB_PREFIX || '';
+    const bembySubPrefix = env.BEMBY_SUB_PREFIX || '';
     if (suiPath && upstreamOrigin && (url.pathname === suiPath || url.pathname.startsWith(suiPath + '/'))) {
       const upUrl = upstreamOrigin + url.pathname + url.search;
       const headers = new Headers(request.headers);
@@ -218,8 +219,10 @@ export default {
       catch (err) { return new Response('Worker error', { status: 500, headers: { 'cache-control': 'no-store' } }); }
     }
     const isCleanSub = p === '/clean-sub' || p.startsWith('/clean-sub.');
-    if (isCleanSub) {
-      const tokenOk = env.SUB_TOKEN && url.searchParams.get('token') === env.SUB_TOKEN;
+    const isBembySub = p === '/bemby-sub' || p.startsWith('/bemby-sub.');
+    if (isCleanSub || isBembySub) {
+      const want = isBembySub ? env.BEMBY_SUB_TOKEN : env.SUB_TOKEN;
+      const tokenOk = want && url.searchParams.get('token') === want;
       if (!tokenOk) return new Response('Unauthorized', { status: 401, headers: { 'cache-control': 'no-store' } });
     } else if (p === '/login') {
       return await handleLogin(request, env, url);
@@ -235,8 +238,9 @@ export default {
     }
     try {
       let cleanSub = {'/clean-sub.yaml':['yaml','text/yaml; charset=utf-8'],'/clean-sub.txt':['txt','text/plain; charset=utf-8'],'/clean-sub.json':['json','application/json; charset=utf-8']}[p];
-      if (p === '/clean-sub') { const ua = (request.headers.get('User-Agent')||'').toLowerCase(); cleanSub = /clash|mihomo|meta|flclash|stash/.test(ua) ? ['yaml','text/yaml; charset=utf-8'] : /sing-box|singbox|sfa|sfi|sfm/.test(ua) ? ['json','application/json; charset=utf-8'] : ['txt','text/plain; charset=utf-8']; }
-      if (cleanSub) { if (!upstreamOrigin || !cleanSubPrefix) return new Response('clean subscription upstream not configured', {status:500}); const up = await fetch(upstreamOrigin + cleanSubPrefix + '.' + cleanSub[0], {cf:{cacheTtl:0,cacheEverything:false}}); if (!up.ok) return new Response('upstream ' + up.status, {status:502}); return new Response(await up.text(), {headers:{'content-type':cleanSub[1],'cache-control':'no-cache'}}); }
+      if (!cleanSub && isBembySub) cleanSub = {'/bemby-sub.yaml':['yaml','text/yaml; charset=utf-8'],'/bemby-sub.txt':['txt','text/plain; charset=utf-8'],'/bemby-sub.json':['json','application/json; charset=utf-8']}[p];
+      if (p === '/clean-sub' || p === '/bemby-sub') { const ua = (request.headers.get('User-Agent')||'').toLowerCase(); cleanSub = /clash|mihomo|meta|flclash|stash/.test(ua) ? ['yaml','text/yaml; charset=utf-8'] : /sing-box|singbox|sfa|sfi|sfm/.test(ua) ? ['json','application/json; charset=utf-8'] : ['txt','text/plain; charset=utf-8']; }
+      if (cleanSub) { const subPrefix = isBembySub ? bembySubPrefix : cleanSubPrefix; if (!upstreamOrigin || !subPrefix) return new Response('clean subscription upstream not configured', {status:500}); const up = await fetch(upstreamOrigin + subPrefix + '.' + cleanSub[0], {cf:{cacheTtl:0,cacheEverything:false}}); if (!up.ok) return new Response('upstream ' + up.status, {status:502}); return new Response(await up.text(), {headers:{'content-type':cleanSub[1],'cache-control':'no-cache'}}); }
       if (p === '/api/servers') return await handleServersApi(request, ctx, env);
       if (p === '/sub' || p === '/mihomo' || p === '/clash' || p === '/subscribe') {
         return await handleSubscription(url, ctx, env);
