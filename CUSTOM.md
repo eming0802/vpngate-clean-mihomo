@@ -11,7 +11,7 @@ into `custom` instead of overwriting the Worker code.
 - `clean-sub` subscription routes in YAML, TXT and JSON, protected by a
   subscription token and proxied from the VPS-generated files.
 - A separate machine token for `GET /api/servers`.
-- Last-good node-list caching with stale-while-revalidate and a KV fallback.
+- Short Cache API caching only (90s API / 120s raw); no KV, no stale fallback — upstream failure returns 502 with an empty list.
 - Explicit clean-score and risk values in the node browser.
 - Reverse proxying for the s-ui panel, including Origin, Referer and
   Location rewriting.
@@ -31,7 +31,6 @@ branch:
 - `PUBLIC_ORIGIN`: public HTTPS origin of this Worker.
 - `CLEAN_SUB_PREFIX`: private subscription-file path prefix, without the
   `.yaml`, `.txt` or `.json` extension.
-- `VPNGATE_CACHE`: KV namespace binding for the last-good node list.
 
 Treat `SUI_PATH` and `CLEAN_SUB_PREFIX` as secrets. Do not commit their
 values, screenshots containing them, or generated subscription URLs.
@@ -43,7 +42,7 @@ values, screenshots containing them, or generated subscription URLs.
    changes listed above.
 3. Scan the diff for credentials, private paths and deployment domains.
 4. Export and back up the currently deployed Worker code.
-5. Confirm every runtime secret/variable and the KV binding exists. If any
+5. Confirm every runtime secret/variable exists (no KV binding needed). If any
    required value is missing, stop before deployment.
 6. Deploy `worker/worker.js` with existing secret bindings preserved.
 7. Verify: login form returns 200; wrong password returns 401; missing or
