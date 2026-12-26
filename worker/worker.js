@@ -12,13 +12,8 @@ const HTML_PAGE = "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset
 // 质量源: ip-api.com 批量接口；画像内存缓存6h，故障自动降级为 null，不阻断出节点
 // ============================================================
 const VPNGATE_API_URL = 'https://www.vpngate.net/api/iphone/';
-const UPSTREAM_TTL = 120; // 原始列表新鲜期 2 分钟；过期先返回 last-good 并后台刷新
-const API_FRESH_TTL = 90; // 完整 API 新鲜期 90 秒
-const LAST_GOOD_TTL = 24 * 3600; // Cache API / KV 中 last-good 至少保留 24 小时
-const LAST_GOOD_KEYS = {
-  raw: 'vpngate-clean:last-good-raw:v3',
-  api: 'vpngate-clean:last-good-api:v3',
-};
+const UPSTREAM_TTL = 120; // 原始列表 Cache API 短缓存 2 分钟；过期实时拉取，不返回旧数据
+const API_FRESH_TTL = 90; // 完整 API Cache API 短缓存 90 秒；无 KV 缓存
 
 // ============================================================
 // 合并订阅(?mode=merged)专用：自建「日本承载IP落地」VLESS-Reality 节点
@@ -271,70 +266,37 @@ export default {
 // 上游 VPNGate CSV 拉取 + 边缘缓存
 // ------------------------------------------------------------
 function lastGoodCacheRequest(kind) {
-  return new Request('https://vpngate-cache.internal/' + kind + '?v=4');
+  return new Request('https://vpngate-cache.internal/' + kind + '?v=5-nokv');
 }
 
-async function readLastGood(kind, env) {
-  const hasCache = typeof caches !== 'undefined' && caches.default;
-  if (hasCache) {
-    try {
-      const hit = await caches.default.match(lastGoodCacheRequest(kind));
-      if (hit) {
-        const body = await hit.text();
-        const storedAt = Number(hit.headers.get('x-vpngate-stored-at')) || 0;
-        if (body && storedAt) return { body, storedAt, source: 'cache' };
-      }
-    } catch (e) {}
-  }
-  const kv = env && env.VPNGATE_CACHE;
-  if (kv && kv.getWithMetadata) {
-    try {
-      const got = await kv.getWithMetadata(LAST_GOOD_KEYS[kind], { type: 'text', cacheTtl: 60 });
-      const storedAt = Number(got && got.metadata && got.metadata.storedAt) || 0;
-      if (got && got.value && storedAt) {
-        const item = { body: got.value, storedAt, source: 'kv' };
-        // Backfill this colo so subsequent browser requests do not depend on KV latency.
-        if (hasCache) {
-          try {
-            await caches.default.put(lastGoodCacheRequest(kind), new Response(item.body, {
-              headers: {
-                'content-type': kind === 'api' ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8',
-                'cache-control': 'public, max-age=' + LAST_GOOD_TTL,
-                'x-vpngate-stored-at': String(storedAt),
-              },
-            }));
-          } catch (e) {}
-        }
-        return item;
-      }
-    } catch (e) {}
-  }
-  return null;
+function shortCacheTtl(kind) {
+  return kind === 'api' ? API_FRESH_TTL : UPSTREAM_TTL;
 }
 
-async function writeLastGood(kind, body, storedAt, env, ctx, awaitWrite) {
-  const jobs = [];
-  if (typeof caches !== 'undefined' && caches.default) {
-    jobs.push(caches.default.put(lastGoodCacheRequest(kind), new Response(body, {
-      headers: {
-        'content-type': kind === 'api' ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8',
-        'cache-control': 'public, max-age=' + LAST_GOOD_TTL,
-        'x-vpngate-stored-at': String(storedAt),
-      },
-    })).catch(() => {}));
-  }
-  const kv = env && env.VPNGATE_CACHE;
-  if (kv && kv.put) {
-    // KV is the cross-colo last-good copy. Cache API alone is colo-local and can be evicted.
-    jobs.push(kv.put(LAST_GOOD_KEYS[kind], body, {
-      expirationTtl: LAST_GOOD_TTL,
-      metadata: { storedAt },
-    }).catch(() => {}));
-  }
-  if (!jobs.length) return;
-  const all = Promise.all(jobs);
-  if (awaitWrite) await all;
-  else if (ctx && ctx.waitUntil) ctx.waitUntil(all);
+async function readShortCache(kind) {
+  if (typeof caches === 'undefined' || !caches.default) return null;
+  try {
+    const hit = await caches.default.match(lastGoodCacheRequest(kind));
+    if (!hit) return null;
+    const body = await hit.text();
+    const storedAt = Number(hit.headers.get('x-vpngate-stored-at')) || 0;
+    if (!body || !storedAt) return null;
+    const ageSec = Math.max(0, Math.floor((Date.now() - storedAt) / 1000));
+    if (ageSec > shortCacheTtl(kind)) return null; // 过期不用旧数据
+    return { body, storedAt, ageSec, source: 'cache' };
+  } catch (e) { return null; }
+}
+
+async function writeShortCache(kind, body, storedAt, ctx) {
+  if (typeof caches === 'undefined' || !caches.default) return;
+  const job = caches.default.put(lastGoodCacheRequest(kind), new Response(body, {
+    headers: {
+      'content-type': kind === 'api' ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8',
+      'cache-control': 'public, max-age=' + shortCacheTtl(kind),
+      'x-vpngate-stored-at': String(storedAt),
+    },
+  })).catch(() => {});
+  await job;
 }
 
 async function fetchUpstreamCsvOnce(url, timeoutMs, controller) {
@@ -385,31 +347,19 @@ async function fetchUpstreamCsv(simulateTimeout, background) {
 
 async function getServers(ctx, opts) {
   const force = !!(opts && opts.force);
-  const refreshOnly = !!(opts && opts.refreshOnly);
-  const env = opts && opts.env;
-  const last = await readLastGood('raw', env);
-  const ageSec = last ? Math.max(0, Math.floor((Date.now() - last.storedAt) / 1000)) : null;
-  if (last && !force && !refreshOnly && ageSec <= UPSTREAM_TTL) {
-    return { servers: parseVpnGateCsv(last.body), cached: true, stale: false, storedAt: last.storedAt, ageSec };
-  }
-  if (last && !refreshOnly) {
-    // Stale-while-revalidate: never make the page wait for a slow upstream when
-    // a validated last-good list exists, including on explicit refresh.
-    if (ctx && ctx.waitUntil && !(opts && opts.simulateTimeout)) {
-      ctx.waitUntil(getServers(ctx, { refreshOnly: true, background: true, env }).catch(() => {}));
+  if (!force && !(opts && opts.simulateTimeout)) {
+    const hit = await readShortCache('raw');
+    if (hit) {
+      return { servers: parseVpnGateCsv(hit.body), cached: true, stale: false, storedAt: hit.storedAt, ageSec: hit.ageSec };
     }
-    return { servers: parseVpnGateCsv(last.body), cached: true, stale: true, storedAt: last.storedAt, ageSec };
   }
   try {
     const { text, parsed } = await fetchUpstreamCsv(!!(opts && opts.simulateTimeout), !!(opts && opts.background));
     const storedAt = Date.now();
-    await writeLastGood('raw', text, storedAt, env, ctx, !last);
+    await writeShortCache('raw', text, storedAt, ctx);
     return { servers: parsed, cached: false, stale: false, storedAt, ageSec: 0 };
   } catch (err) {
-    if (last) {
-      return { servers: parseVpnGateCsv(last.body), cached: true, stale: true, storedAt: last.storedAt, ageSec };
-    }
-    throw new Error((err && err.message ? err.message : String(err)) + '且无可用缓存');
+    throw new Error((err && err.message ? err.message : String(err)) + '（无 KV/旧缓存兜底）');
   }
 }
 
@@ -449,12 +399,6 @@ async function buildServersApiPayload(ctx, env, opts) {
   };
 }
 
-function markPayloadStale(body, ageSec) {
-  return body
-    .replace('"stale":false', '"stale":true')
-    .replace(/"cacheAgeSec":\d+/, '"cacheAgeSec":' + Math.max(0, ageSec || 0));
-}
-
 function serversApiResponse(body, cacheState, ageSec, stale, source) {
   return new Response(body, {
     status: 200,
@@ -470,42 +414,40 @@ function serversApiResponse(body, cacheState, ageSec, stale, source) {
   });
 }
 
-async function refreshServersApi(ctx, env) {
-  const fresh = await buildServersApiPayload(ctx, env, { refreshOnly: true, background: true });
-  // Do not let an upstream/quality failure replace a good payload with stale or
-  // quality-less data. A brand-new payload must have nodes and usable purity data.
-  if (!fresh.stale && fresh.count >= 10 && fresh.qualityCount >= Math.ceil(fresh.count / 2)) {
-    await writeLastGood('api', fresh.body, fresh.storedAt, env, ctx, true);
-  }
-  return fresh;
-}
-
 async function handleServersApi(request, ctx, env) {
   const u = new URL(request.url);
   const force = u.searchParams.get('refresh') === '1';
   const simulateTimeout = request.headers.get('x-vpngate-test') === 'upstream-timeout';
-  const last = await readLastGood('api', env);
-  if (last) {
-    const ageSec = Math.max(0, Math.floor((Date.now() - last.storedAt) / 1000));
-    const fresh = ageSec <= API_FRESH_TTL && !force && !simulateTimeout;
-    if (!fresh && !simulateTimeout && ctx && ctx.waitUntil) {
-      ctx.waitUntil(refreshServersApi(ctx, env).catch(() => {}));
+  if (!force && !simulateTimeout) {
+    const hit = await readShortCache('api');
+    if (hit) {
+      return serversApiResponse(
+        hit.body.replace(/"cacheAgeSec":\d+/, '"cacheAgeSec":' + hit.ageSec),
+        'hit', hit.ageSec, false, 'cache');
     }
-    const stale = !fresh;
-    return serversApiResponse(
-      stale ? markPayloadStale(last.body, ageSec) : last.body.replace(/"cacheAgeSec":\d+/, '"cacheAgeSec":' + ageSec),
-      simulateTimeout ? 'stale-simulated-timeout' : (fresh ? 'hit' : (force ? 'stale-refresh' : 'stale')),
-      ageSec,
-      stale,
-      last.source,
-    );
   }
-  // Cold colo + cold KV: build once with official HTTPS/HTTP race + retry, then
-  // await the global KV seed before responding so the next colo is not cold.
-  const fresh = await buildServersApiPayload(ctx, env, { force, simulateTimeout });
-  if (fresh.count < 10) throw new Error('vpngate.net 返回节点过少且无可用缓存');
-  await writeLastGood('api', fresh.body, fresh.storedAt, env, ctx, true);
-  return serversApiResponse(fresh.body, 'miss-seeded', 0, false);
+  try {
+    const fresh = await buildServersApiPayload(ctx, env, { force, simulateTimeout });
+    if (fresh.count < 10) throw new Error('vpngate.net 返回节点过少');
+    await writeShortCache('api', fresh.body, fresh.storedAt, ctx);
+    return serversApiResponse(fresh.body, 'miss', 0, false);
+  } catch (err) {
+    const message = err && err.message ? err.message : String(err);
+    const body = JSON.stringify({
+      error: true, message, updatedAt: new Date().toISOString(),
+      cached: false, stale: false, cacheAgeSec: 0, count: 0, servers: [],
+    });
+    return new Response(body, {
+      status: 502,
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        'access-control-allow-origin': '*',
+        'cache-control': 'no-store',
+        'x-vpngate-cache': 'miss-error',
+        'x-vpngate-stale': '0',
+      },
+    });
+  }
 }
 
 // ------------------------------------------------------------
