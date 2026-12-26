@@ -117,7 +117,7 @@ function hasValidBasicAuth(request, env) {
     return safeEqual(decoded, (env.AUTH_USER || '') + ':' + env.AUTH_PASS);
   } catch (e) { return false; }
 }
-// 机器 token:仅供槽位容器刷新候选池,只放行 GET /api/servers,
+// 机器 token:仅供槽位容器刷新候选池,只放行 GET /api/servers 与 GET /api/scam,
 // 与页面登录(AUTH_USER/AUTH_PASS)、订阅(SUB_TOKEN)完全独立。
 async function hasValidApiToken(request, env) {
   if (!env.API_TOKEN) return false;
@@ -213,6 +213,13 @@ export default {
       const loc = respHeaders.get('location');
       if (loc && publicOrigin) respHeaders.set('location', loc.replace(upstreamOrigin, publicOrigin));
       return new Response(up.body, { status: up.status, statusText: up.statusText, headers: respHeaders });
+    }
+    if (p === '/api/scam' && request.method === 'GET') {
+      if (!(await hasValidApiToken(request, env))) {
+        return new Response('Unauthorized', { status: 401, headers: { 'cache-control': 'no-store' } });
+      }
+      try { return await handleScamApi(url, ctx); }
+      catch (err) { return new Response('score=unknown\n', { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } }); }
     }
     if (p === '/api/servers' && request.method === 'GET' && (await hasValidApiToken(request, env))) {
       try { return await handleServersApi(request, ctx, env); }
@@ -593,6 +600,34 @@ async function fetchScamScore(ip) {
     const v = m ? parseInt(m[1], 10) : null;
     return v === null || isNaN(v) ? null : Math.min(100, v);
   } catch (e) { return null; }
+}
+
+// 出口欺诈分查询(官方 watchdog 格式 score=<n>):仅机器 token,
+// 复用 fetchScamScore + scamMem/边缘 24h 缓存;查不到 score=unknown,
+// 调用方不得因 unknown 判脏轮换。
+async function handleScamApi(url, ctx) {
+  const ip = (url.searchParams.get('ip') || '').trim();
+  const parts = ip.split('.');
+  const valid = parts.length === 4 && parts.every((x) => /^\d{1,3}$/.test(x) && Number(x) <= 255 && String(Number(x)) === x.replace(/^0+(?=\d)/, ''));
+  const reply = (v) => new Response('score=' + v + '\n', {
+    headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+  });
+  if (!valid) return reply('unknown');
+  await loadScamCache();
+  const now = Date.now();
+  const c = scamMem.get(ip);
+  if (c && now - c.t < SCAM_TTL_MS) return reply(c.score === null || c.score === undefined ? 'unknown' : c.score);
+  const score = await fetchScamScore(ip);
+  scamMem.set(ip, score === null ? { t: now - SCAM_TTL_MS / 2, score: null } : { t: now, score });
+  if (ctx && typeof caches !== 'undefined' && caches.default) {
+    const dump = {};
+    for (const [k, v] of scamMem) dump[k] = v;
+    ctx.waitUntil(caches.default.put(
+      new Request('https://vpngate-cache.internal/scam?v=1'),
+      new Response(JSON.stringify(dump), { headers: { 'cache-control': 'public, max-age=86400' } })
+    ));
+  }
+  return reply(score === null ? 'unknown' : score);
 }
 
 async function enrichScam(servers, ctx) {
