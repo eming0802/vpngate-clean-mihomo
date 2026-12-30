@@ -1,0 +1,12 @@
+[Unit]
+Description=VPNGate host slot fwmark routing (fail-closed tables)
+After=network-pre.target
+Before=vpngate-singbox.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/vpngate-host/bin/setup-rules.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

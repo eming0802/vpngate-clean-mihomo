@@ -1,0 +1,14 @@
+[Unit]
+Description=VPNGate host tunnel slot %i
+After=vpngate-host-rules.service network-online.target
+Requires=vpngate-host-rules.service
+
+[Service]
+WorkingDirectory=/opt/vpngate-host/slots/%i
+Environment=VPNGATE_DIR=/opt/vpngate-host/slots/%i
+ExecStart=/usr/sbin/openvpn --config /opt/vpngate-host/slots/%i/running.ovpn
+Restart=no
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

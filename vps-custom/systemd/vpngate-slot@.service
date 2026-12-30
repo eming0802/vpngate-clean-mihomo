@@ -1,0 +1,13 @@
+[Unit]
+Description=VPNGate host slot agent %i (refresh + watchdog)
+After=vpngate-host-rules.service network-online.target
+Requires=vpngate-host-rules.service
+
+[Service]
+WorkingDirectory=/opt/vpngate-host/slots/%i
+ExecStart=/opt/vpngate-host/bin/slot-agent.sh %i
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

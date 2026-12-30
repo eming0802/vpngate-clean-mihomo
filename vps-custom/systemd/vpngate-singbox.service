@@ -1,0 +1,13 @@
+[Unit]
+Description=VPNGate host sing-box (VLESS+WS inbounds)
+After=vpngate-host-rules.service network-online.target
+Requires=vpngate-host-rules.service
+
+[Service]
+ExecStart=/usr/local/bin/sing-box run -c /opt/vpngate-host/sing-box.json
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
