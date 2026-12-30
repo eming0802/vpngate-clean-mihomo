@@ -32,6 +32,17 @@ import time
 import urllib.parse
 import urllib.request
 
+
+def _load_env_file(path='/etc/vpngate-clean/env'):
+    try:
+        for ln in open(path):
+            ln=ln.strip()
+            if ln and not ln.startswith('#') and '=' in ln:
+                k,v=ln.split('=',1); os.environ.setdefault(k.strip(),v.strip())
+    except OSError:
+        pass
+_load_env_file()
+
 BASE = '/opt/vpngate-clean'
 SLOT_MAP = os.path.join(BASE, 'slot-map.json')
 SLOTS_JSON = os.path.join(BASE, 'slots.json')

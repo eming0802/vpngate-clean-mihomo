@@ -1,5 +1,16 @@
 #!/usr/bin/env python3
 import json, os, subprocess, base64, urllib.parse, os, fcntl, collections
+
+def _load_env_file(path='/etc/vpngate-clean/env'):
+    try:
+        for ln in open(path):
+            ln=ln.strip()
+            if ln and not ln.startswith('#') and '=' in ln:
+                k,v=ln.split('=',1); os.environ.setdefault(k.strip(),v.strip())
+    except OSError:
+        pass
+_load_env_file()
+
 lock=open('/tmp/gen-clean-sub.lock','w')
 try:
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
