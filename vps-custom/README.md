@@ -4,9 +4,9 @@
 token、私有路径、订阅 URL 或节点 UUID；运行时值只存在于 VPS。
 整体部署顺序见 [`../CUSTOM.md`](../CUSTOM.md)。
 
-## 固定方案
+## 默认方案（可自定义）
 
-- 恰好 20 槽，全多地区、无主槽，日本是普通国家；单国上限 9，
+- 默认 20 槽全多地区、无主槽（可自定义）；单国上限 8（日韩各最多 8），
   换国多样性优先（未占用国家 > 占用最少国家）。
 - 严格 100 分同一口径：候选/挑选/健康/订阅都要求 `clean=100`、
   `proxy=false`、`hosting=false`、实测出口国 = 绑定国；分数
@@ -144,7 +144,7 @@ python3 host/init-20-slots.py \
   --sub-server argo.example.com
 ```
 
-存量迁移（先 `--dry-run`；多样性优先保留 20 个入口、单国上限 9，
+存量迁移（先 `--dry-run`；多样性优先保留 20 个入口、单国上限 8（日韩各最多 8），
 保留原槽号/端口/凭据，不足 20 自动新建，旧文件备份）：
 
 ```bash
@@ -184,3 +184,14 @@ s-ui。首次运行后查 `coordinator.log` 的同步记录。
    不要开机启用 `vpngate-tunnel@<i>`（agent 刷新后拉起）。
 7. 加 cron；手工跑一次 `sync_subscriptions.py`，确认订阅文件与
    逐槽合格/排除说明；验证 Worker `/clean-sub` 节点数与之一致。
+
+## 自定义教程
+
+- 槽位数：`VPNGATE_SLOT_COUNT`（默认 20）。增槽先补槽位
+  目录/入口凭据/入站/ingress，减槽先退役并同步
+  slots.json 与 slot-map.json；数量三处一致才生成订阅。
+- 单国上限（日韩配比）：`VPNGATE_MAX_PER_COUNTRY`
+  （默认 8，即 20 槽日韩各最多 8）。改后存量超限逐步迁出。
+- 主槽+多地区：slot-map.json 中给固定槽加 `"main": true`
+  并指定 country；主槽只在本国内重选、不换国、不参与
+  多样性迁移，其余槽为多地区槽。删标记即恢复多地区。
