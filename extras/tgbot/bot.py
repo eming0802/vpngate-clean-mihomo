@@ -695,12 +695,12 @@ def ask_confirm(desc, fn, danger=False, warn=None):
     nonce = '%06x' % random.getrandbits(24)
     PENDING[nonce] = {'fn': fn, 'desc': desc, 'expires': time.time() + 120}
     if not danger:
-        send('🟡 确认操作: <b>%s</b>' % esc(desc), ikb([[('✅ 确认执行', 'ok:' + nonce), ('❌ 取消', 'cx:' + nonce)]]))
+        send('🟡 确认操作: <b>%s</b>' % esc(desc), ikb([[('✅ 确认', 'ok:' + nonce), ('❌ 取消', 'cx:' + nonce)]]))
     else:
         if warn:
             send('⚠️ ' + warn)
         send('🟠 ' + esc(desc) + '\n\n此操作影响较大,请再次确认。',
-             ikb([[('⚠️ 我已知晓,继续', 'd2:' + nonce), ('❌ 取消', 'cx:' + nonce)]]))
+             ikb([[('⚠️ 继续', 'd2:' + nonce), ('❌ 取消', 'cx:' + nonce)]]))
 
 def exec_pending(nonce):
     p = PENDING.pop(nonce, None)
@@ -772,10 +772,10 @@ def node_status():
     return '\n'.join(lines)
 
 # ---------------- 菜单 ----------------
-M_MAIN = [[('🩺 一键体检', 'health:dial'), ('📊 实时面板', 'panel')],
-          [('🛠 管理', 'm:admin'), ('📈 趋势测速', 'm:trend')],
-          [('📩 订阅链接', 'subs')],
-          [('🔔 告警中心', 'm:alerts'), ('ℹ️ 帮助', 'help')]]
+M_MAIN = [[('🩺 体检', 'health:dial'), ('📊 面板', 'panel')],
+          [('🛠 管理', 'm:admin'), ('📈 趋势', 'm:trend')],
+          [('📩 订阅', 'subs'), ('🔔 告警', 'm:alerts')],
+          [('ℹ️ 帮助', 'help')]]
 
 def sub_text():
     n = len(slot_ids())
@@ -786,31 +786,30 @@ def sub_text():
             + '💡 换新设备:把这条链接粘进客户端即可')
 def m_admin():
     # 两列紧凑布局:12 项 6 行,手机一屏看完,功能不丢
-    return ikb([[('🖥 服务管理', 'svc'), ('🌏 节点切换', 'node')],
-                [('🛡 封禁管理', 'f2b'), ('🌐 线路诊断', 'diag')],
-                [('🔑 SSH记录', 'ssh:log'), ('🖥 进程TOP', 'top')],
-                [('📩 订阅链接', 'subs'), ('📥 订阅自检', 'q:geocheck')],
-                [('📦 一键备份', 'q:backup'), ('🧹 清理内存', 'q:memclean')],
-                [('🧨 维护模式', 'm:maint'), ('⬅️ 返回', 'm:main')]])
+    return ikb([[('🖥 服务', 'svc'), ('🌏 节点', 'node')],
+                [('🛡 封禁', 'f2b'), ('🌐 诊断', 'diag')],
+                [('🔑 SSH', 'ssh:log'), ('🖥 进程', 'top')],
+                [('📩 订阅', 'subs'), ('📥 自检', 'q:geocheck')],
+                [('📦 备份', 'q:backup'), ('🧹 清理', 'q:memclean')],
+                [('🧨 维护', 'm:maint'), ('⬅️ 返回', 'm:main')]])
 def svc_menu():
-    btns = [('▶️ ' + s, 'q:restart:' + s) for s in SVC_CORE]
-    btns.append(('▶️ 全部隧道重启', 'q:restart:multi'))
-    btns.append(('▶️ 全部核心重启', 'a:svc:restart-all'))
+    short = {'s-ui': 's-ui', CLOUDFLARED_SVC: '隧道', 'vpngate-singbox': 'singbox'}
+    btns = [('▶️ ' + short.get(s, s[:8]), 'q:restart:' + s) for s in SVC_CORE]
+    btns.append(('▶️ 全隧道', 'q:restart:multi'))
+    btns.append(('▶️ 全核心', 'a:svc:restart-all'))
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
     rows.append([('⬅️ 返回', 'm:admin')])
     return ikb(rows)
 def node_menu():
-    return ikb([[('🌏 协调器巡检一轮', 'q:coordinator')],
-                [('🛠 %d 槽轮换' % len(slot_ids()), 'slots'),
-                 ('📡 %d 槽出口' % len(slot_ids()), 'node:status')],
-                [('⬅️ 返回', 'm:admin')]])
+    return ikb([[('🌏 巡检', 'q:coordinator'), ('🛠 轮换', 'slots')],
+                [('📡 出口', 'node:status'), ('⬅️ 返回', 'm:admin')]])
 def maint_menu():
-    return ikb([[('⛔ 停止全部', 'd:stopall'), ('▶️ 启动全部', 'a:startall')],
-                [('♻️ 重启整机', 'd:reboot'), ('⬅️ 返回', 'm:admin')]])
+    return ikb([[('⛔ 全停', 'd:stopall'), ('▶️ 全启', 'a:startall')],
+                [('♻️ 重启机', 'd:reboot'), ('⬅️ 返回', 'm:admin')]])
 def trend_menu():
-    return ikb([[('📈 24h 趋势', 'trend'), ('🚀 测速', 'm:speed')], [('⬅️ 返回', 'm:main')]])
+    return ikb([[('📈 趋势', 'trend'), ('🚀 测速', 'm:speed')], [('⬅️ 返回', 'm:main')]])
 def speed_menu():
-    rows = [[('🚀 VPS 国际直连', 'sp:0')]]
+    rows = [[('🚀 直连测速', 'sp:0')]]
     row = []
     for s in slot_ids():
         cc = slot_cc(s)
@@ -826,7 +825,7 @@ def alerts_menu():
     dai = '开' if state_get('daily', True) else '关'
     sil = '开' if state_get('silent', True) else '关'
     return ikb([[('🟡 重要: ' + imp, 't:important'), ('⚪ 日报: ' + dai, 't:daily')],
-                [('🌙 静默1-8点: ' + sil, 't:silent'), ('📜 最近告警', 'alerts:log')],
+                [('🌙 静默: ' + sil, 't:silent'), ('📜 记录', 'alerts:log')],
                 [('⬅️ 返回', 'm:main')]])
 HELP = ('📖 <b>使用说明</b>\n\n'
         '🩺 <b>一键体检</b>: 真实拨测全部节点(逐节点实测 204),发现问题给修复按钮。\n\n'
@@ -909,7 +908,7 @@ def route_cb(data, qid, mid):
     elif data == 'svc':
         show('🖥 服务管理(点服务名重启)', svc_menu())
     elif data == 'node':
-        show('🌏 节点切换', node_menu())
+        show('🌏 节点切换(%d 槽)' % len(slot_ids()), node_menu())
     elif data == 'node:status':
         show('⏳ 探测中...')
         threading.Thread(target=lambda: send(node_status()), daemon=True).start()
