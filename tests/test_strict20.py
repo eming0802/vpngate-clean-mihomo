@@ -694,6 +694,8 @@ class TgBotTest(unittest.TestCase):
             self.assertTrue(all(len(r) == 2 for r in g['m_admin']()))
             self.assertEqual(len(g['m_admin']()), 6)
             self.assertTrue(all(len(r) <= 2 for r in g['alerts_menu']()))
+            g['sh'] = lambda cmd, timeout=60: type('R', (), {'stdout': '204', 'returncode': 0})()
+            self.assertTrue(all(c == '204' for _, c, _ in g['dial_run']()))
 
 
 class RepoHygieneTest(unittest.TestCase):
