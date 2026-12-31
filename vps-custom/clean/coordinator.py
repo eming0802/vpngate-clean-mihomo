@@ -58,8 +58,9 @@ SCAM_MAX = 25            # official VPNGATE_SCAM_MAX threshold
 SCAM_CACHE_TTL = 3600    # same egress IP rechecked at most hourly
 SCAM_CONFIRM = 2         # consecutive dirty rounds before re-pick
 SUI_DB = os.environ.get('SUI_DB', '/usr/local/s-ui/db/s-ui.db')
-SLOT_COUNT = 20
-MAX_PER_COUNTRY = 9
+SLOT_COUNT = int(os.environ.get('VPNGATE_SLOT_COUNT', '20'))
+# Default JP/KR each at most 8 of 20; override per deployment.
+MAX_PER_COUNTRY = int(os.environ.get('VPNGATE_MAX_PER_COUNTRY', '8'))
 MIN_SPEED = 3_000_000
 GRACE_SECONDS = 1800
 GRACE_OBSERVATIONS = 2
@@ -845,8 +846,12 @@ def diversity_rebalance(slotmap, state, cooldown, egress_by_slot, states):
                   and cooldown.get(cc, 0) <= now and len(pool[cc]) >= 2]
         if not unused:
             return False
-    slot = sorted([s for s in slotmap['slots'] if s['country'] == source_cc],
-                  key=lambda a: a['slot'])[-1]
+    # Main slots are pinned to their country; never diversity-moved.
+    movable = [s for s in slotmap['slots']
+               if s['country'] == source_cc and not s.get('main')]
+    if not movable:
+        return False
+    slot = sorted(movable, key=lambda a: a['slot'])[-1]
     exclude = {ip for k, ip in egress_by_slot.items() if k != slot['slot'] and ip}
     for other in slotmap['slots']:
         if other is slot:
@@ -1094,7 +1099,8 @@ def main():
         return 0
 
     ss['last_release_processed_ts'] = int(ss.get('pending_release_ts') or now)
-    cooldown[old_cc] = now + COUNTRY_COOLDOWN
+    if not slot.get('main'):
+        cooldown[old_cc] = now + COUNTRY_COOLDOWN
     atomic_json(STATE_FILE, state)
 
     try:
@@ -1119,8 +1125,14 @@ def main():
             off = int(s.get('offset') or 0)
             if cand:
                 exclude.add(cand[off % len(cand)])
-        choice = choose_replacement(pool, counts, cooldown,
-                                    int(time.time()), exclude)
+        if slot.get('main'):
+            # Main slot: pinned country, strict re-pick in-country only.
+            rows = pool.get(old_cc) or []
+            choice = (old_cc, (int(slot.get('offset') or 0) + attempt)
+                      % max(1, len(rows))) if rows else None
+        else:
+            choice = choose_replacement(pool, counts, cooldown,
+                                        int(time.time()), exclude)
         if not choice:
             break
         cc, offset = choice
