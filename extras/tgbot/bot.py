@@ -18,7 +18,8 @@ SLOT_COUNT = 20
 DB_F = BASE + '/data.db'
 VG = '/opt/vpngate-host/slots'
 SLOT_MAP_F = '/opt/vpngate-clean/slot-map.json'
-SVC_CORE = ['s-ui', 'cloudflared', 'vpngate-singbox']
+CLOUDFLARED_SVC = os.environ.get('CLOUDFLARED_SVC', 'cloudflared')
+SVC_CORE = ['s-ui', CLOUDFLARED_SVC, 'vpngate-singbox']
 LOCK = threading.RLock()
 
 def log(msg):
@@ -562,7 +563,7 @@ def backup_file():
        '/root/kp-443.txt /root/kp-8388.txt /root/kp-8444.txt '
        '/etc/ssh/sshd_config.d/99-hardening.conf /etc/fail2ban/jail.d/sshd.local '
        '/etc/sysctl.d/ /etc/systemd/system/vpngate-tunnel@.service /etc/systemd/system/xray.service '
-       '/etc/systemd/system/tgbot.service /etc/systemd/system/cloudflared.service 2>/dev/null' % f, 60)
+       '/etc/systemd/system/tgbot.service /etc/systemd/system/%s.service 2>/dev/null' % (f, CLOUDFLARED_SVC), 60)
     return f if os.path.exists(f) else None
 
 def tg_file(path, caption):
@@ -641,7 +642,7 @@ def do_action(key):
         sh('systemctl restart %s' % name, 60)
         return ('✅ %s 已重启' % name) if svc_active(name) else ('❌ %s 重启失败' % name)
     if key == 'startall':
-        sh('systemctl start s-ui cloudflared vpngate-singbox')
+        sh('systemctl start s-ui %s vpngate-singbox' % CLOUDFLARED_SVC)
         for s in slot_ids():
             sh('systemctl start vpngate-slot@%d' % s, 20)
         return '全部代理已启动(20 槽)'
@@ -662,7 +663,14 @@ def act_run(cmd, timeout=90):
 
 def sub_check():
     if not SUB_URL:
-        return '未配置 SUB_URL,无法自检默认订阅 /sub'
+        # No URL configured: count nodes in the generated sub file.
+        try:
+            subfile = json.load(open('/opt/vpngate-clean/slots.json')).get('subfile') or ''
+            n = open('/www/wwwroot/vpngate-sub/' + os.path.basename(subfile)).read().count('  - name:')
+            return '%s /sub 生成文件: %d 个节点(理想 20,少于 20 表示有槽未实测合格,不凑数)' % (
+                '✅' if 0 < n <= SLOT_COUNT else '⚪', n)
+        except Exception:
+            return '未配置 SUB_URL 且生成文件不可读,无法自检默认订阅 /sub'
     r = sh('curl -s -m 15 -- ' + shlex.quote(SUB_URL), 25)
     if r.returncode != 0 or not r.stdout:
         return '❌ /sub 拉取失败'
