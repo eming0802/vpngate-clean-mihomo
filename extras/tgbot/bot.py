@@ -356,7 +356,7 @@ def dial_run(full=False):
     from concurrent.futures import ThreadPoolExecutor
     def one(s):
         egress, score, cc = slot_state(s)
-        r = sh("curl -s -o /dev/null -w '%{http_code}' -m 8 --interface vpnm%d "
+        r = sh("curl -s -o /dev/null -w '%%{http_code}' -m 8 --interface vpnm%d "
                "https://www.gstatic.com/generate_204" % s, 12)
         code = r.stdout.strip() or '000'
         return ('槽%d %s' % (s, cc), code, egress)
