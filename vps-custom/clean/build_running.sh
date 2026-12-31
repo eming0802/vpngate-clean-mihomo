@@ -29,6 +29,7 @@ fi
     printf 'auth-user-pass %s\nauth-nocache\n' "$DIR/auth.txt"
   fi
   cat <<TAIL
+dev-type tun
 dev vpnm$IDX
 setenv MARK $MARK
 setenv TABLE $TABLE
