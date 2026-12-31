@@ -10,7 +10,7 @@ import json
 import os
 import sys
 
-SLOT_COUNT = 20
+SLOT_COUNT = int(os.environ.get('VPNGATE_SLOT_COUNT', '20'))
 
 
 def build_config(slots, offset=0):
