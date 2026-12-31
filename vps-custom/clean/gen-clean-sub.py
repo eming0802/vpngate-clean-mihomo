@@ -16,7 +16,7 @@ import re
 import time
 import urllib.parse
 
-SLOT_COUNT = 20
+SLOT_COUNT = int(os.environ.get('VPNGATE_SLOT_COUNT', '20'))
 HEALTH_MAX_AGE = 900
 BASE = os.environ.get('VPNGATE_CLEAN_BASE', '/opt/vpngate-clean')
 HOST_SLOTS = os.environ.get('VPNGATE_HOST_SLOTS', '/opt/vpngate-host/slots')
