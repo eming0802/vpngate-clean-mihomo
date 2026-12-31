@@ -484,7 +484,6 @@ def send_panel():
     mid = send(panel_text(), PANEL_KB)
     if mid:
         state_set('panel_msg_id', mid)
-        API.call('pinChatMessage', {'chat_id': OWNER, 'message_id': mid, 'disable_notification': True})
     return mid
 
 def edit_panel():
@@ -588,7 +587,7 @@ def sample_alerts():
         if n.isdigit():
             st[key] = n
     # 槽位出口变更: 双确认去抖 + 只在"实测国家变化(换国)"时推送;
-    # 同一国家内换 IP 只更新基线、不打扰(置顶面板仍实时可见)
+    # 同一国家内换 IP 只更新基线、不打扰(面板消息仍实时可见)
     changes = []
     silent_ip = 0
     for s in slot_ids():
@@ -934,7 +933,7 @@ def alerts_menu():
                 [('⬅️ 返回主菜单', 'm:main')]])
 HELP = ('📖 <b>使用说明</b>\n\n'
         '🩺 <b>一键体检</b>: 真实拨测全部节点(逐节点实测 204),发现问题给修复按钮。\n\n'
-        '📊 <b>实时面板</b>: 已置顶的消息每小时自动刷新,随时打开 TG 看最新状态。\n\n'
+        '📊 <b>实时面板</b>: 面板消息每小时自动刷新,随时打开 TG 看最新状态。\n\n'
         '🛠 <b>管理</b>: 服务重启 / 换节点 / 订阅自检 / 维护模式(重启整机等高危操作)。\n\n'
         '📈 <b>趋势测速</b>: 24 小时 CPU/内存趋势、各节点真实测速。\n\n'
         '🛡 <b>封禁管理</b>: 查看/解封 fail2ban 封禁的 IP(误封自救)。\n'
@@ -1001,7 +1000,7 @@ def route_cb(data, qid, mid):
         show_async(lambda: health_report(dial_html(dial_run(full=(data == 'health:fulldial')))),
                    '⏳ <b>真实拨测中</b>:逐节点经隧道请求 generate_204,约 40 秒。\n结果会自动更新到这条消息。')
     elif data == 'panel':
-        show_async(lambda: ('📌 <b>实时面板已发送并置顶</b>\n每小时自动刷新,点下方返回主菜单继续操作。'
+        show_async(lambda: ('📌 <b>实时面板已发送</b>\n每小时自动刷新,点下方返回主菜单继续操作。'
                             if send_panel() else '⚠️ 面板发送失败,请稍后重试。',
                             ikb([[('⬅️ 返回主菜单', 'm:main')]])))
     elif data == 'm:admin':
