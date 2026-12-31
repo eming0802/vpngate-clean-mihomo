@@ -1,9 +1,9 @@
 # Custom Worker 分支
 
 本分支是完整部署形态：Worker（节点浏览器 + 机器 API + 唯一订阅 +
-s-ui 反代）与 VPS 侧 20 槽多地区出口。方案写死、没有可选分支：
+s-ui 反代）与 VPS 侧 20 槽多地区出口。默认方案如下，均可自定义（见文末教程）：
 
-- 20 槽全多地区、无主槽，日本是普通国家，单国上限 9，多样性优先。
+- 默认 20 槽全多地区、无主槽（可改主槽+多地区），单国上限 8（日韩各最多 8），多样性优先。
 - 严格 100 分：`clean=100`、`proxy=false`、`hosting=false`、
   实测出口国 = 绑定国；分数缺失/异常一律不合格（fail-closed）。
 - 唯一订阅 `/clean-sub`（YAML/TXT/JSON），只输出实测合格节点，
@@ -76,7 +76,7 @@ python3 vps-custom/host/init-20-slots.py \
 ```
 
 已有部署迁移（保留原槽号/端口/UUID/WS path，稀疏编号可迁移；
-多样性优先选 20 个、单国上限 9；先看计划再执行，旧文件自动备份）：
+多样性优先选 20 个、单国上限 8（日韩各最多 8）；先看计划再执行，旧文件自动备份）：
 
 ```bash
 python3 vps-custom/host/migrate-to-20.py --dry-run
@@ -113,3 +113,11 @@ python3 vps-custom/host/migrate-to-20.py \
 Worker 的节点抓取/浏览器部分源自上游；合并上游时保留本分支的
 鉴权、唯一订阅、严格 100 分画像与 s-ui 反代逻辑，合并后按第 5 步
 重新验证。VPS 侧脚本与 Worker 的评分公式必须同步修改。
+
+## 自定义
+
+默认 20 多地区槽、日韩各最多 8，可改槽位数
+（`VPNGATE_SLOT_COUNT`）、单国上限
+（`VPNGATE_MAX_PER_COUNTRY`），也可改主槽+多地区槽
+（slot-map.json 给固定槽加 `"main": true`）。
+操作步骤见 README「自定义」与 vps-custom/README「自定义教程」。
