@@ -105,8 +105,7 @@ unreachable/blackhole，标记流量被拒，绝不回落主路由泄露。
 
 ### 增加订阅
 
-默认只有一条订阅 `/sub`（`/clean-sub` 是兼容旧链接的别名，
-同一 token、同一份节点）。想再加一条独立订阅（独立路径、
+默认只有一条订阅 `/sub`。想再加一条独立订阅（独立路径、
 独立 token、独立源站文件），不用改代码：在 Worker 上设置
 Secret `SUBSCRIPTIONS_JSON`，例如增加 `/family`：
 
