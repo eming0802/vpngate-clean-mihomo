@@ -127,7 +127,7 @@ def edit(mid, text, kb=None):
     if not mid:
         return False
     p = {'chat_id': OWNER, 'message_id': mid, 'text': text[:4096], 'parse_mode': 'HTML'}
-    if kb:
+    if kb is not None:   # kb=[] 显式移除 inline 键盘(确认/取消后防重复点击)
         p['reply_markup'] = {'inline_keyboard': kb}
     r = API.call('editMessageText', p)
     return bool(r and r.get('ok'))
@@ -142,22 +142,53 @@ def sh(cmd, timeout=60):
     except Exception as e:
         return subprocess.CompletedProcess(cmd, 1, '', str(e))
 
+_CACHE = {}
+def cached(key, ttl, fn):
+    now = time.time()
+    hit = _CACHE.get(key)
+    if hit and now - hit[0] < ttl:
+        return hit[1]
+    val = fn()
+    _CACHE[key] = (now, val)
+    return val
+
+def svc_active_many(names):
+    # 一次 systemctl 查全部(原逐个调用,20 槽约 0.2s),结果短缓存 5s
+    names = list(names)
+    def fetch():
+        out = sh('systemctl is-active ' + ' '.join(names), 10).stdout.splitlines()
+        return {n: (i < len(out) and out[i].strip() == 'active')
+                for i, n in enumerate(names)}
+    return cached('svc:' + ','.join(names), 5, fetch)
+
 def svc_active(name):
-    return sh('systemctl is-active %s' % name, 10).stdout.strip() == 'active'
+    return svc_active_many([name]).get(name, False)
 
 def listening_ports():
-    out = sh("ss -tln | awk '{print $4}' | grep -oE '[0-9]+$'", 15).stdout
-    return set(int(x) for x in out.split())
+    def fetch():
+        out = sh("ss -tln | awk '{print $4}' | grep -oE '[0-9]+$'", 15).stdout
+        return set(int(x) for x in out.split())
+    return cached('ports', 10, fetch)
 
+_CPU_PREV = {'v': None, 'pct': 0}
 def cpu_pct():
-    def sample():
-        for ln in open('/proc/stat'):
-            if ln.startswith('cpu '):
-                f = [int(x) for x in ln.split()[1:9]]
-                return f[3] + f[4], sum(f)
-    a = sample(); time.sleep(0.3); b = sample()
-    tot = b[1] - a[1]; idl = b[0] - a[0]
-    return int(100 * (1 - idl / tot)) if tot > 0 else 0
+    # 用与上次读数的差值算占用,不再 sleep 0.3s 阻塞点击响应
+    cur = None
+    for ln in open('/proc/stat'):
+        if ln.startswith('cpu '):
+            f = [int(x) for x in ln.split()[1:9]]
+            cur = (f[3] + f[4], sum(f), time.time())
+            break
+    if cur is None:
+        return _CPU_PREV['pct']
+    prev = _CPU_PREV['v']
+    _CPU_PREV['v'] = cur
+    if prev and cur[2] - prev[2] >= 0.2 and cur[1] > prev[1]:
+        _CPU_PREV['pct'] = int(100 * (1 - (cur[0] - prev[0]) / (cur[1] - prev[1])))
+    elif not prev:
+        time.sleep(0.05)
+        return cpu_pct()
+    return _CPU_PREV['pct']
 
 def mem_pct():
     mi = {}
@@ -175,7 +206,7 @@ def uptime_str():
     up = float(open('/proc/uptime').read().split()[0])
     return '%dh%02dm' % (int(up // 3600), int(up % 3600 // 60))
 
-def slot_ids():
+def _slot_ids_raw():
     """当前实际槽位 id 列表(数量/id 均动态,不写死)。"""
     try:
         ids = []
@@ -198,6 +229,9 @@ def slot_ids():
         log('WARN slot_ids empty: slot-map and slot dirs unreadable')
     return []
 
+def slot_ids():
+    return list(cached('slot_ids', 10, _slot_ids_raw))
+
 def slot_file(s, name):
     try:
         return open('%s/%s/%s' % (VG, s, name)).read().strip()
@@ -215,8 +249,10 @@ def slot_cc(s):
 
 def slot_state(s):
     """(egress, score, cc) for one slot."""
-    score = slot_file(s, 'score.txt')
-    return slot_file(s, 'egress.txt'), (int(score) if score.isdigit() else None), slot_cc(s)
+    def fetch():
+        score = slot_file(s, 'score.txt')
+        return slot_file(s, 'egress.txt'), (int(score) if score.isdigit() else None), slot_cc(s)
+    return cached('slot_state:%d' % s, 5, fetch)
 
 def confirm_exit(st, tag, ip, cc, now, pend_ttl=300):
     """出口变更双确认去抖。同一新出口需连续两轮巡检(约40s)一致才确认,
@@ -278,9 +314,13 @@ def _proc_net_dev():
 def main_dev(devs=None):
     """默认路由所在接口即主网卡(动态识别,不写死接口名)。"""
     devs = _proc_net_dev() if devs is None else devs
+    hit = _CACHE.get('main_dev')
+    if hit and time.time() - hit[0] < 60 and hit[1] in devs:
+        return hit[1]
     out = sh("ip -4 route get 1.1.1.1 2>/dev/null", 10).stdout
     m = re.search(r'\bdev\s+(\S+)', out)
     if m and m.group(1) in devs and not re.match(r'^vpnm\d+$', m.group(1)):
+        _CACHE['main_dev'] = (time.time(), m.group(1))
         return m.group(1)
     for dev in devs:   # 兜底只认物理网卡命名,避免误选 tun/wg 等隧道
         if dev.startswith(('eth', 'ens', 'enp', 'wlan', 'eno', 'em')):
@@ -377,12 +417,18 @@ def dial_html(res):
 
 # ---------------- 报告 ----------------
 def health_report(dial_lines=None):
+    if dial_lines is None:
+        return cached('health_report', 10, lambda: _health_report_raw(None))
+    return _health_report_raw(dial_lines)
+
+def _health_report_raw(dial_lines=None):
     issues = []
     cpu, mem, disk = cpu_pct(), mem_pct(), disk_pct()
     t = ['<b>🩺 VPS 体检报告</b>  📅 ' + time.strftime('%m-%d %H:%M') + ' · 运行 ' + uptime_str()]
     t.append('🖥 CPU %s %d%%   💾 内存 %s %d%%' % (bar(cpu), cpu, bar(mem), mem))
     t.append('📦 磁盘 %s %d%%' % (bar(disk), disk))
-    bad = [s for s in SVC_CORE if not svc_active(s)]
+    _st = svc_active_many(SVC_CORE)
+    bad = [s for s in SVC_CORE if not _st.get(s)]
     if bad:
         t.append('❌ 服务未运行: ' + esc(', '.join(bad)))
         for s in bad:
@@ -409,15 +455,19 @@ def health_report(dial_lines=None):
         t.append('━━ 发现 %d 个问题 👇' % len(issues))
     kb = ikb([[(tt, cb) for cb, tt in issues[i:i + 2]]
               for i in range(0, len(issues), 2)])
-    kb += ikb([[('🩺 真实拨测', 'health:dial'), ('🔄 重检', 'health:quick')],
-               [('⬅️ 主菜单', 'm:main')]])
+    kb += ikb([[('🩺 真实拨测', 'health:dial'), ('🔄 重新体检', 'health:quick')],
+               [('⬅️ 返回主菜单', 'm:main')]])
     return '\n'.join(t), kb
 
 # ---------------- 面板 ----------------
 def panel_text():
+    return cached('panel_text', 10, _panel_text_raw)
+
+def _panel_text_raw():
     cpu, mem, disk = cpu_pct(), mem_pct(), disk_pct()
     ids = slot_ids()
-    ok = sum(1 for s in ids if svc_active('vpngate-tunnel@%d' % s))
+    _st = svc_active_many(['vpngate-tunnel@%d' % s for s in ids])
+    ok = sum(1 for s in ids if _st.get('vpngate-tunnel@%d' % s))
     strict_ok = sum(1 for s in ids if slot_state(s)[1] == 100)
     tr = today_traffic_lines()
     t = ['<b>📌 VPS 控制面板</b> · ' + time.strftime('%H:%M') + ' 更新 · 运行 ' + uptime_str()]
@@ -428,7 +478,7 @@ def panel_text():
         t.append('📊 今日流量:\n' + '\n'.join('  ' + x for x in tr))
     return '\n'.join(t)
 
-PANEL_KB = ikb([[('🩺 体检', 'health:dial'), ('📈 趋势', 'm:trend')], [('🛠 管理', 'm:admin'), ('🔔 告警', 'm:alerts')]])
+PANEL_KB = ikb([[('🩺 一键体检', 'health:dial'), ('📈 趋势测速', 'm:trend')], [('🛠 管理菜单', 'm:admin'), ('🔔 告警中心', 'm:alerts')]])
 
 def send_panel():
     mid = send(panel_text(), PANEL_KB)
@@ -462,6 +512,9 @@ def trend_bars(col, hours=24, buckets=24):
     return '%s\n峰值 %d%% · 最低 %d%%' % (out, max(known) if known else 0, min(known) if known else 0)
 
 def trends_text():
+    return cached('trends_text', 30, _trends_text_raw)
+
+def _trends_text_raw():
     t = ['<b>📈 24 小时趋势</b>']
     t.append('🖥 CPU:\n' + trend_bars('cpu'))
     t.append('💾 内存:\n' + trend_bars('mem'))
@@ -590,15 +643,15 @@ def alert_loop():
 def f2b_menu():
     out = sh('fail2ban-client status sshd 2>/dev/null', 15).stdout
     if 'Total banned' not in out:
-        return ('🛡 SSH 封禁管理\n⚠️ fail2ban 未运行或未安装,无封禁数据。',
-                ikb([[('🔄 刷新', 'f2b'), ('⬅️ 返回', 'm:admin')]]))
+        return ('🛡 <b>SSH 封禁管理 · fail2ban</b>\n⚠️ fail2ban 未运行或未安装,当前无封禁数据可显示。',
+                ikb([[('🔄 刷新状态', 'f2b'), ('⬅️ 返回管理菜单', 'm:admin')]]))
     m = re.search(r'Total banned:\s*(\d+)', out)
     bl = re.search(r'Banned IP list:\s*(.*)', out)
     iplist = bl.group(1).split() if bl and bl.group(1).strip() else []
-    lines = ['🛡 SSH 封禁管理', '当前封禁 %s 个 IP' % (m.group(1) if m else '?')]
+    lines = ['🛡 <b>SSH 封禁管理 · fail2ban</b>', '当前封禁 %s 个 IP,点下方按钮可解封误封地址。' % (m.group(1) if m else '?')]
     btns = [('🔓 ' + ip, 'q:unban:' + ip) for ip in iplist[:10]]
     kb = [btns[i:i + 2] for i in range(0, len(btns), 2)]
-    kb.append([('🔄 刷新', 'f2b'), ('⬅️ 返回', 'm:admin')])
+    kb.append([('🔄 刷新状态', 'f2b'), ('⬅️ 返回管理菜单', 'm:admin')])
     if iplist:
         lines.append('封禁列表(点下方按钮解封):')
         lines += ['  ' + ip for ip in iplist[:10]]
@@ -620,18 +673,33 @@ def ssh_log_text():
 def diag_text():
     targets = [('腾讯DNS', '119.29.29.29'), ('联通169骨干', '219.158.30.81'), ('阿里DNS', '223.5.5.5')]
     lines = ['🌐 线路诊断(从 VPS 测回程线路):']
-    for name, ip in targets:
+    from concurrent.futures import ThreadPoolExecutor
+    def _ping(t):
+        name, ip = t
         r = sh('ping -c 10 -W 2 %s 2>/dev/null | tail -2' % ip, 30)
         loss = re.search(r'([\d.]+)% packet loss', r.stdout)
         avg = re.search(r'= [\d.]+/([\d.]+)/', r.stdout)
-        lines.append('%s %s: 丢包 %s%% · 均值 %sms' % (name, ip, loss.group(1) if loss else '?', avg.group(1) if avg else '?'))
+        return '%s %s: 丢包 %s%% · 均值 %sms' % (name, ip, loss.group(1) if loss else '?', avg.group(1) if avg else '?')
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        lines += list(ex.map(_ping, targets))
     lines.append('💡 骨干丢包高 = 晚高峰拥塞(等待或换出口);全部正常 = 检查节点本身')
     return '\n'.join(lines)
 
 def top_text():
-    mem = sh("ps aux --sort=-%mem | awk 'NR<=6{printf \"%-14s %s%%\\n\", $11, $4}'", 15).stdout
-    cpu = sh("ps aux --sort=-%cpu | awk 'NR<=6{printf \"%-14s %s%%\\n\", $11, $3}'", 15).stdout
-    return '🖥 内存占用 TOP5:\n' + mem + '\n\n🔥 CPU 占用 TOP5:\n' + cpu
+    return cached('top_text', 10, _top_text_raw)
+
+def _top_text_raw():
+    rows = []
+    for ln in sh('ps aux', 15).stdout.splitlines()[1:]:
+        p = ln.split(None, 10)
+        if len(p) == 11:
+            try:
+                rows.append((float(p[2]), float(p[3]), p[10].split()[0]))
+            except ValueError:
+                pass
+    fmt = lambda rs, i: '\n'.join('%-14s %s%%' % (r[2][:14], r[i]) for r in rs[:5])
+    return ('🖥 内存占用 TOP5:\n' + fmt(sorted(rows, key=lambda r: -r[1]), 1)
+            + '\n\n🔥 CPU 占用 TOP5:\n' + fmt(sorted(rows, key=lambda r: -r[0]), 0))
 
 def backup_file():
     ts = time.strftime('%Y%m%d-%H%M')
@@ -679,13 +747,14 @@ def rotate_slot(s):
 
 def slots_menu():
     rows = []
+    _st = svc_active_many(['vpngate-tunnel@%d' % s for s in slot_ids()])
     for s in slot_ids():
         egress, score, cc = slot_state(s)
-        act = '🟢' if svc_active('vpngate-tunnel@%d' % s) else '🔴'
+        act = '🟢' if _st.get('vpngate-tunnel@%d' % s) else '🔴'
         mark = '💯' if score == 100 else '⚪'
         rows.append([('槽%d %s %s %s %s' % (s, cc, act, mark, egress or '无出口'), 'noop'),
                      ('🔄', 'q:rot:%d' % s)])
-    rows.append([('⬅️ 返回', 'node')])
+    rows.append([('⬅️ 返回节点切换', 'node')])
     return ikb(rows)
 
 # ---------------- 确认机制 ----------------
@@ -695,46 +764,63 @@ def ask_confirm(desc, fn, danger=False, warn=None):
     nonce = '%06x' % random.getrandbits(24)
     PENDING[nonce] = {'fn': fn, 'desc': desc, 'expires': time.time() + 120}
     if not danger:
-        send('🟡 确认操作: <b>%s</b>' % esc(desc), ikb([[('✅ 确认', 'ok:' + nonce), ('❌ 取消', 'cx:' + nonce)]]))
+        send('🟡 <b>确认操作</b>: <b>%s</b>\n确认后立即执行,取消则什么都不做。' % esc(desc), ikb([[('✅ 确认执行', 'ok:' + nonce), ('❌ 取消操作', 'cx:' + nonce)]]))
     else:
-        if warn:
-            send('⚠️ ' + warn)
-        send('🟠 ' + esc(desc) + '\n\n此操作影响较大,请再次确认。',
-             ikb([[('⚠️ 继续', 'd2:' + nonce), ('❌ 取消', 'cx:' + nonce)]]))
+        send('🟠 <b>高风险操作确认</b>: <b>%s</b>\n%s\n此操作影响较大,请再次确认后执行。'
+             % (esc(desc), ('⚠️ ' + esc(warn)) if warn else '执行后无法撤销。'),
+             ikb([[('⚠️ 继续执行', 'd2:' + nonce), ('❌ 取消操作', 'cx:' + nonce)]]))
 
-def exec_pending(nonce):
+def exec_pending(nonce, mid=None):
     p = PENDING.pop(nonce, None)
     if not p:
-        send('⏳ 确认已过期,请重新操作。')
+        if not edit(mid, '⏳ 确认已过期或已处理,请重新操作。', []):
+            send('⏳ 确认已过期,请重新操作。')
         return
+    if time.time() > p['expires']:
+        if not edit(mid, '⏳ 确认已过期: <b>%s</b>\n请重新操作。' % esc(p['desc']), []):
+            send('⏳ 确认已过期,请重新操作。')
+        return
+    # 先编辑原确认消息移除按钮,防重复点击,再执行
+    edit(mid, '⏳ 正在执行: <b>%s</b> ...' % esc(p['desc']), [])
     if p.get('reboot'):
         open(BASE + '/reboot_pending', 'w').write(time.strftime('%F %T'))
         send('♻️ 正在重启整机... 恢复后机器人自动发回执。\n⚠️ 3 分钟未收到回执 → 服务商面板 VNC。')
         time.sleep(1)
         sh('systemctl reboot', 10)
         return
-    send('⏳ 正在执行: <b>%s</b> ...' % esc(p['desc']))
-    out = p['fn']()
-    send('✅ 完成: <b>%s</b>\n%s' % (esc(p['desc']), esc(str(out))[:500]))
+    def run():
+        try:
+            out = p['fn']()
+            send('✅ 完成: <b>%s</b>\n%s' % (esc(p['desc']), esc(str(out))[:500]),
+                 ikb([[('⬅️ 返回主菜单', 'm:main')]]))
+        except Exception as e:
+            send('⚠️ 执行失败: <b>%s</b>\n%s' % (esc(p['desc']), esc(str(e)[:300])))
+    threading.Thread(target=run, daemon=True).start()
 
 def do_action(key):
     if key.startswith('restart:'):
         name = key.split(':', 1)[1]
         if name == 'multi':
-            ok = sum(1 for s in slot_ids()
-                     if sh('systemctl restart vpngate-tunnel@%d' % s, 30).returncode == 0)
-            return '多地区隧道重启: %d/%d 成功' % (ok, len(slot_ids()))
+            from concurrent.futures import ThreadPoolExecutor
+            ids = slot_ids()
+            with ThreadPoolExecutor(max_workers=10) as ex:
+                ok = sum(1 for r in ex.map(
+                    lambda s: sh('systemctl restart vpngate-tunnel@%d' % s, 30).returncode, ids)
+                    if r == 0)
+            _CACHE.pop('panel_text', None)
+            return '多地区隧道重启: %d/%d 成功' % (ok, len(ids))
         sh('systemctl restart %s' % name, 60)
         return ('✅ %s 已重启' % name) if svc_active(name) else ('❌ %s 重启失败' % name)
-    if key == 'startall':
-        sh('systemctl start s-ui %s vpngate-singbox' % CLOUDFLARED_SVC)
-        for s in slot_ids():
-            sh('systemctl start vpngate-slot@%d' % s, 20)
-        return '全部代理已启动(%d 槽)' % len(slot_ids())
-    if key == 'stopall':
-        for s in slot_ids():
-            sh('systemctl stop vpngate-slot@%d vpngate-tunnel@%d' % (s, s), 20)
-        return '全部槽位已停止'
+    if key in ('startall', 'stopall'):
+        from concurrent.futures import ThreadPoolExecutor
+        verb = 'start' if key == 'startall' else 'stop'
+        units = ['vpngate-slot@%d' % s for s in slot_ids()]
+        if key == 'startall':
+            sh('systemctl start s-ui %s vpngate-singbox' % CLOUDFLARED_SVC)
+        with ThreadPoolExecutor(max_workers=10) as ex:
+            list(ex.map(lambda u: sh('systemctl %s %s' % (verb, u), 20), units))
+        _CACHE.pop('panel_text', None)
+        return ('全部代理已启动(%d 槽)' % len(units)) if key == 'startall' else '全部槽位已停止'
     if key == 'memclean':
         sh('sync; echo 3 > /proc/sys/vm/drop_caches', 15)
         return '内存已清理,当前 %d%%' % mem_pct()
@@ -772,10 +858,30 @@ def node_status():
     return '\n'.join(lines)
 
 # ---------------- 菜单 ----------------
-M_MAIN = [[('🩺 体检', 'health:dial'), ('📊 面板', 'panel')],
-          [('🛠 管理', 'm:admin'), ('📈 趋势', 'm:trend')],
-          [('📩 订阅', 'subs'), ('🔔 告警', 'm:alerts')],
-          [('ℹ️ 帮助', 'help')]]
+M_MAIN = [[('🩺 一键体检', 'health:dial'), ('📊 实时面板', 'panel')],
+          [('🛠 管理菜单', 'm:admin'), ('📈 趋势测速', 'm:trend')],
+          [('📩 订阅链接', 'subs'), ('🔔 告警中心', 'm:alerts')],
+          [('ℹ️ 使用说明', 'help')]]
+# 菜单正文用长标题+说明行撑满气泡,使 inline 键盘全宽显示
+MAIN_TEXT = ('🤖 <b>TG 掌上控制台 · 主菜单</b>\n'
+             '有事先按 🩺 一键体检,其他功能点开按钮就会用。\n'
+             '面板每小时自动刷新,告警异常会主动推送。')
+ADMIN_TEXT = ('🛠 <b>管理菜单 · 全部功能</b>\n'
+              '服务重启 / 节点切换 / 订阅自检 / 一键备份都在这里。\n'
+              '⚠️ 维护模式含重启整机等高危操作,点前看清确认。')
+ALERTS_TEXT = ('🔔 <b>告警中心 · 开关设置</b>\n'
+               '重要告警关 = 全部不推;静默时段(1-8点)只压普通告警。\n'
+               '点按钮立即切换并保存,弹窗会反馈当前状态。')
+MAINT_TEXT = ('🧨 <b>维护模式 · 高风险操作</b>\n'
+              '停止全部服务会让所有节点断线,重启整机断线 1-2 分钟。\n'
+              '⚠️ 操作前请确认,执行后机器人会发回执。')
+TREND_TEXT = ('📈 <b>趋势与测速 · 运行数据</b>\n'
+              '趋势看 24 小时 CPU/内存,测速逐节点真实下载实测。')
+SPEED_TEXT = ('🚀 <b>节点测速 · 15 秒下载实测</b>\n'
+              '点直连或任意槽位开始测速,结果稍后发到本对话。')
+SVC_TEXT = ('🖥 <b>服务管理 · 点服务名重启</b>\n'
+            '单个服务点名重启,全部隧道/全部核心一键批量重启。\n'
+            '重启期间对应节点会短暂断线,完成后有回执。')
 
 def sub_text():
     n = len(slot_ids())
@@ -786,28 +892,27 @@ def sub_text():
             + '💡 换新设备:把这条链接粘进客户端即可')
 def m_admin():
     # 两列紧凑布局:12 项 6 行,手机一屏看完,功能不丢
-    return ikb([[('🖥 服务', 'svc'), ('🌏 节点', 'node')],
-                [('🛡 封禁', 'f2b'), ('🌐 诊断', 'diag')],
-                [('🔑 SSH', 'ssh:log'), ('🖥 进程', 'top')],
-                [('📩 订阅', 'subs'), ('📥 自检', 'q:geocheck')],
-                [('📦 备份', 'q:backup'), ('🧹 清理', 'q:memclean')],
-                [('🧨 维护', 'm:maint'), ('⬅️ 返回', 'm:main')]])
+    return ikb([[('🖥 服务管理', 'svc'), ('🌏 节点切换', 'node')],
+                [('🛡 封禁管理', 'f2b'), ('🌐 线路诊断', 'diag')],
+                [('🔑 SSH记录', 'ssh:log'), ('🖥 进程TOP', 'top')],
+                [('📩 订阅链接', 'subs'), ('📥 订阅自检', 'q:geocheck')],
+                [('📦 一键备份', 'q:backup'), ('🧹 清理内存', 'q:memclean')],
+                [('🧨 维护模式', 'm:maint'), ('⬅️ 返回主菜单', 'm:main')]])
 def svc_menu():
-    short = {'s-ui': 's-ui', CLOUDFLARED_SVC: '隧道', 'vpngate-singbox': 'singbox'}
-    btns = [('▶️ ' + short.get(s, s[:8]), 'q:restart:' + s) for s in SVC_CORE]
-    btns.append(('▶️ 全隧道', 'q:restart:multi'))
-    btns.append(('▶️ 全核心', 'a:svc:restart-all'))
+    btns = [('▶️ ' + s, 'q:restart:' + s) for s in SVC_CORE]
+    btns.append(('▶️ 全部隧道服务', 'q:restart:multi'))
+    btns.append(('▶️ 全部核心服务', 'a:svc:restart-all'))
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
-    rows.append([('⬅️ 返回', 'm:admin')])
+    rows.append([('⬅️ 返回管理菜单', 'm:admin')])
     return ikb(rows)
 def node_menu():
-    return ikb([[('🌏 巡检', 'q:coordinator'), ('🛠 轮换', 'slots')],
-                [('📡 出口', 'node:status'), ('⬅️ 返回', 'm:admin')]])
+    return ikb([[('🌏 协调器巡检', 'q:coordinator'), ('🛠 槽位轮换', 'slots')],
+                [('📡 查看当前出口', 'node:status'), ('⬅️ 返回管理菜单', 'm:admin')]])
 def maint_menu():
-    return ikb([[('⛔ 全停', 'd:stopall'), ('▶️ 全启', 'a:startall')],
-                [('♻️ 重启机', 'd:reboot'), ('⬅️ 返回', 'm:admin')]])
+    return ikb([[('⛔ 停止全部服务', 'd:stopall'), ('▶️ 启动全部服务', 'a:startall')],
+                [('♻️ 重启整机', 'd:reboot'), ('⬅️ 返回管理菜单', 'm:admin')]])
 def trend_menu():
-    return ikb([[('📈 趋势', 'trend'), ('🚀 测速', 'm:speed')], [('⬅️ 返回', 'm:main')]])
+    return ikb([[('📈 趋势统计', 'trend'), ('🚀 节点测速', 'm:speed')], [('⬅️ 返回主菜单', 'm:main')]])
 def speed_menu():
     rows = [[('🚀 直连测速', 'sp:0')]]
     row = []
@@ -818,15 +923,15 @@ def speed_menu():
             rows.append(row); row = []
     if row:
         rows.append(row)
-    rows.append([('⬅️ 返回', 'm:trend')])
+    rows.append([('⬅️ 返回趋势菜单', 'm:trend')])
     return ikb(rows)
 def alerts_menu():
     imp = '开' if state_get('important', True) else '关'
     dai = '开' if state_get('daily', True) else '关'
     sil = '开' if state_get('silent', True) else '关'
-    return ikb([[('🟡 重要: ' + imp, 't:important'), ('⚪ 日报: ' + dai, 't:daily')],
-                [('🌙 静默: ' + sil, 't:silent'), ('📜 记录', 'alerts:log')],
-                [('⬅️ 返回', 'm:main')]])
+    return ikb([[('🟡 重要告警: ' + imp, 't:important'), ('⚪ 每日日报: ' + dai, 't:daily')],
+                [('🌙 静默时段: ' + sil, 't:silent'), ('📜 最近告警记录', 'alerts:log')],
+                [('⬅️ 返回主菜单', 'm:main')]])
 HELP = ('📖 <b>使用说明</b>\n\n'
         '🩺 <b>一键体检</b>: 真实拨测全部节点(逐节点实测 204),发现问题给修复按钮。\n\n'
         '📊 <b>实时面板</b>: 已置顶的消息每小时自动刷新,随时打开 TG 看最新状态。\n\n'
@@ -839,7 +944,8 @@ HELP = ('📖 <b>使用说明</b>\n\n'
         '🆘 <b>应急三步</b>:\n1. 体检 → 看哪个❌ → 点修复按钮\n'
         '2. 修不好 → 管理里重启对应服务\n'
         '3. 全没反应 → 服务商面板 VNC(死机只能这样救)\n\n'
-        '⚠️ 重启整机后 3 分钟没收到机器人回执 → 服务商面板。')
+        '⚠️ 重启整机后 3 分钟没收到机器人回执 → 服务商面板。\n\n'
+        '⌨️ <b>斜杠命令</b>: /menu /panel /health /admin /node /svc /trend /alerts /sub /backup /help')
 
 # ---------------- 更新处理 ----------------
 LAST_CB = {'data': '', 'ts': 0.0}
@@ -863,75 +969,79 @@ def route_cb(data, qid, mid):
             toast = '未知开关'
     if data in SLOW_OPS or data.startswith('sp:'):
         toast = '⏳ 已开始,结果稍后更新'
-    API.call('answerCallbackQuery', {'callback_query_id': qid, 'text': toast or '✓'})
+    if qid:
+        API.call('answerCallbackQuery', {'callback_query_id': qid, 'text': toast or '✓'})
 
+    _nav = _CACHE.setdefault('nav', {})
+    _nav[mid] = _nav.get(mid, 0) + 1
+    _gen = _nav[mid]
     def show(text, kb=None):
         if not edit(mid, text, kb):
             send(text, kb)
+    def show_async(fn, loading='⏳ 读取中,马上更新到这条消息...'):
+        show(loading)
+        def run():
+            try:
+                txt, kb = fn()
+            except Exception as e:
+                txt, kb = '⚠️ 读取失败: %s' % esc(str(e)[:200]), None
+            if _nav.get(mid) == _gen:   # 用户已切走则不覆盖新菜单
+                edit(mid, txt, kb)
+        threading.Thread(target=run, daemon=True).start()
 
     if data in ('m:main', '/start'):
-        show('🤖 <b>TG 掌上控制台</b>\n有事先按 🩺 体检,其他的点开就会用。', ikb(M_MAIN))
+        show(MAIN_TEXT, ikb(M_MAIN))
     elif data == 'subs':
         send(sub_text())   # 单独发一条,方便长按复制
     elif data == 'help':
         show(HELP)
     elif data == 'health:quick':
-        txt, kb = health_report()
-        show(txt, kb)
-    elif data == 'health:dial':
-        show('⏳ <b>真实拨测中</b>(逐节点实测,约 40 秒)...')
-        def run():
-            res = dial_run(full=False)
-            txt, kb = health_report(dial_html(res))
-            edit(mid, txt, kb)
-        threading.Thread(target=run, daemon=True).start()
-    elif data == 'health:fulldial':
-        show('⏳ <b>全量拨测中</b>(%d 节点)...' % len(slot_ids()))
-        def runf():
-            res = dial_run(full=True)
-            txt, kb = health_report(dial_html(res))
-            edit(mid, txt, kb)
-        threading.Thread(target=runf, daemon=True).start()
+        show_async(lambda: health_report())
+    elif data in ('health:dial', 'health:fulldial'):
+        show_async(lambda: health_report(dial_html(dial_run(full=(data == 'health:fulldial')))),
+                   '⏳ <b>真实拨测中</b>:逐节点经隧道请求 generate_204,约 40 秒。\n结果会自动更新到这条消息。')
     elif data == 'panel':
-        mid2 = send_panel()
-        show('📌 面板已发送并置顶(每小时自动刷新)。' if mid2 else '面板发送失败。')
+        show_async(lambda: ('📌 <b>实时面板已发送并置顶</b>\n每小时自动刷新,点下方返回主菜单继续操作。'
+                            if send_panel() else '⚠️ 面板发送失败,请稍后重试。',
+                            ikb([[('⬅️ 返回主菜单', 'm:main')]])))
     elif data == 'm:admin':
-        show('🛠 管理', m_admin())
+        show(ADMIN_TEXT, m_admin())
     elif data == 'm:alerts':
-        show('🔔 告警中心', alerts_menu())
+        show(ALERTS_TEXT, alerts_menu())
     elif data == 'm:maint':
-        show('🧨 维护模式(高风险操作)', maint_menu())
+        show(MAINT_TEXT, maint_menu())
     elif data == 'm:trend':
-        show('📈 趋势与测速', trend_menu())
+        show(TREND_TEXT, trend_menu())
     elif data == 'm:speed':
-        show('🚀 测速(15 秒下载实测)', speed_menu())
+        show(SPEED_TEXT, speed_menu())
     elif data == 'svc':
-        show('🖥 服务管理(点服务名重启)', svc_menu())
+        show(SVC_TEXT, svc_menu())
     elif data == 'node':
-        show('🌏 节点切换(%d 槽)' % len(slot_ids()), node_menu())
+        show('🌏 <b>节点切换 · %d 个槽位</b>\n协调器巡检一轮,或进槽位轮换手动换出口。\n查看当前出口可看每槽地区与严格100分状态。' % len(slot_ids()), node_menu())
     elif data == 'node:status':
-        show('⏳ 探测中...')
-        threading.Thread(target=lambda: send(node_status()), daemon=True).start()
+        show_async(lambda: (node_status(), ikb([[('⬅️ 返回节点切换', 'node')]])),
+                   '⏳ 正在读取各槽位出口状态,马上更新...')
     elif data == 'trend':
-        show('⏳ 统计中...')
-        threading.Thread(target=lambda: send(trends_text()), daemon=True).start()
+        show_async(lambda: (trends_text(), ikb([[('⬅️ 返回趋势菜单', 'm:trend')]])),
+                   '⏳ 正在统计 24 小时趋势数据,马上更新...')
     elif data.startswith('sp:'):
         dev = data[3:]
-        show('⏳ 测速中(15 秒下载实测)...')
-        threading.Thread(target=lambda: send('🚀 测速结果\n' + speed_all(None if dev == '0' else dev)), daemon=True).start()
+        show_async(lambda: ('🚀 <b>测速结果</b>(15 秒下载实测)\n'
+                            + speed_all(None if dev == '0' else dev),
+                            ikb([[('⬅️ 返回节点测速', 'm:speed')]])),
+                   '⏳ 测速中:15 秒下载实测,请稍等...')
     elif data == 'f2b':
-        text, kb = f2b_menu()
-        show(text, kb)
+        show_async(lambda: f2b_menu())
     elif data == 'diag':
-        show('⏳ 线路诊断中(ping 3 目标 ×10 次,约 30 秒)...')
-        threading.Thread(target=lambda: send(diag_text()), daemon=True).start()
+        show_async(lambda: (diag_text(), ikb([[('⬅️ 返回管理菜单', 'm:admin')]])),
+                   '⏳ 线路诊断中:并行 ping 3 个目标 ×10 次,约 10 秒...')
     elif data == 'ssh:log':
-        show('⏳ 读取中...')
-        threading.Thread(target=lambda: send(ssh_log_text()), daemon=True).start()
+        show_async(lambda: (ssh_log_text(), ikb([[('⬅️ 返回管理菜单', 'm:admin')]])),
+                   '⏳ 正在读取 SSH 登录记录,马上更新...')
     elif data == 'top':
-        show(top_text())
+        show_async(lambda: (top_text(), ikb([[('⬅️ 返回管理菜单', 'm:admin')]])))
     elif data == 'slots':
-        show('🛠 多地区槽位(🔄 = 轮换该槽出口)', slots_menu())
+        show_async(lambda: ('🛠 <b>多地区槽位 · 出口轮换</b>\n每行一个槽位,点 🔄 严格重选该槽出口(只接受实测100分)。', slots_menu()))
     elif data == 'noop':
         pass
     elif data.startswith('q:rot:'):
@@ -973,8 +1083,7 @@ def route_cb(data, qid, mid):
         elif key == 'memclean':
             ask_confirm('清理内存缓存', lambda: do_action('memclean'), danger=False)
         elif key == 'startall':
-            do_action('startall')
-            send('✅ 全部代理服务已启动')
+            ask_confirm('启动全部代理服务(核心服务+全部槽位)', lambda: do_action('startall'), danger=False)
     elif data.startswith('d:'):
         what = data[2:]
         if what == 'reboot':
@@ -983,33 +1092,23 @@ def route_cb(data, qid, mid):
         elif what == 'stopall':
             ask_confirm('停止全部代理服务(所有节点断线,面板保留)', lambda: do_action('stopall'), danger=True)
     elif data.startswith('ok:'):
-        exec_pending(data[3:])
+        exec_pending(data[3:], mid)
     elif data.startswith('cx:'):
-        PENDING.pop(data[3:], None)
-        send('❌ 已取消。')
+        p = PENDING.pop(data[3:], None)
+        desc = ('<b>%s</b>' % esc(p['desc'])) if p else '该操作'
+        if not edit(mid, '❌ 已取消: ' + desc + '\n按钮已移除,不会执行。', []):
+            send('❌ 已取消。')
     elif data.startswith('d2:'):
-        nonce = data[3:]
-        p = PENDING.get(nonce)
-        if not p or time.time() > p['expires']:
-            PENDING.pop(nonce, None)
-            send('⏳ 确认已过期,请重新操作。')
-            return
-        if p.get('reboot'):
-            open(BASE + '/reboot_pending', 'w').write(time.strftime('%F %T'))
-            send('♻️ 正在重启整机... 恢复后自动发回执。\n⚠️ 3 分钟未收到回执 → 服务商面板 VNC。')
-            time.sleep(1)
-            sh('systemctl reboot', 10)
-        else:
-            send('⏳ 正在执行...')
-            out = p['fn']()
-            send('✅ 完成:\n' + esc(str(out))[:600])
+        exec_pending(data[3:], mid)
     elif data.startswith('t:'):
-        show('🔔 告警中心', alerts_menu())   # 开关已在上方切换并弹窗反馈
+        show(ALERTS_TEXT, alerts_menu())   # 开关已在上方切换并弹窗反馈
     elif data == 'alerts:log':
-        show('⏳ 读取中...')
-        threading.Thread(target=lambda: send('📜 最近告警:\n' + esc(act_run('tail -20 %s/alerts.log 2>/dev/null || echo "(暂无告警记录)"' % BASE, 15))), daemon=True).start()
+        show_async(lambda: ('📜 <b>最近告警记录</b>(最新 20 条)\n'
+                            + esc(act_run('tail -20 %s/alerts.log 2>/dev/null || echo "(暂无告警记录)"' % BASE, 15)),
+                            ikb([[('⬅️ 返回告警中心', 'm:alerts')]])),
+                   '⏳ 正在读取最近告警记录,马上更新...')
     else:
-        show('未知按钮,请点 ⬅️ 返回主菜单。')
+        show('⚠️ 未知按钮,可能是旧消息的键盘。\n请点下方返回主菜单重新进入。', ikb([[('⬅️ 返回主菜单', 'm:main')]]))
 
 def handle_update(u):
     msg = u.get('message') or {}
@@ -1030,14 +1129,32 @@ def handle_update(u):
         if msg.get('chat', {}).get('id') != OWNER or (msg.get('from') or {}).get('id') != OWNER:
             return
         txt = (msg.get('text') or '').strip()
-        if '订阅' in txt or txt.lower() in ('sub', '链接'):
+        cmd = txt.split()[0].split('@')[0].lower() if txt.startswith('/') else ''
+        # 斜杠命令映射到既有按钮路由,功能与点按钮完全一致
+        COMMANDS = {'/start': 'm:main', '/menu': 'm:main', '/panel': 'panel',
+                    '/health': 'health:dial', '/admin': 'm:admin',
+                    '/alerts': 'm:alerts', '/trend': 'm:trend', '/sub': 'subs',
+                    '/backup': 'q:backup', '/help': 'help', '/node': 'node',
+                    '/svc': 'svc', '/maint': 'm:maint', '/slots': 'slots'}
+        if cmd in COMMANDS:
+            route_cb(COMMANDS[cmd], None, None)
+        elif cmd:
+            send('⚠️ 未知命令 <code>%s</code>\n可用: /menu /panel /health /admin /node /svc /trend /alerts /sub /backup /help'
+                 % esc(cmd), ikb(M_MAIN))
+        elif '订阅' in txt or txt.lower() in ('sub', '链接'):
             send(sub_text())
         else:
-            send('🤖 点按钮操作 👇\n(要订阅链接: 点 📩 或直接发"订阅")', ikb(M_MAIN))
+            send(MAIN_TEXT, ikb(M_MAIN))
 
 def main():
     log('=== bot v3.1 starting ===')
     API.call('deleteWebhook')
+    API.call('setMyCommands', {'commands': [
+        {'command': c, 'description': d} for c, d in [
+            ('menu', '主菜单'), ('panel', '实时面板'), ('health', '一键体检'),
+            ('admin', '管理菜单'), ('node', '节点切换'), ('slots', '槽位出口轮换'),
+            ('svc', '服务管理'), ('trend', '趋势测速'), ('alerts', '告警中心'),
+            ('sub', '订阅链接'), ('backup', '一键备份'), ('help', '使用说明')]]})
     me = API.call('getMe')
     log('bot: %s' % (me or {}).get('result', {}).get('username', '?'))
     db_init()
@@ -1048,7 +1165,7 @@ def main():
         send('✅ <b>VPS 已重启完成</b>(重启时间: %s)\n\n' % esc(ts) + txt, kb)
     else:
         send_panel()
-        send('🤖 <b>TG 掌上控制台 v3.1 已上线</b>(响应速度优化)\n点按钮操作,常用 🩺 一键体检。', ikb(M_MAIN))
+        send('🤖 <b>TG 掌上控制台已上线 · 主菜单</b>\n有事先按 🩺 一键体检,其他功能点开按钮就会用。\n面板每小时自动刷新,告警异常会主动推送。', ikb(M_MAIN))
     threading.Thread(target=alert_loop, daemon=True).start()
     offset = 0
     while True:
