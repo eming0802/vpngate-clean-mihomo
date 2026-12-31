@@ -49,9 +49,15 @@ def load_state():
 
 def save_state(st):
     with LOCK:
-        if st is not STATE:
-            STATE.clear(); STATE.update(st)
-        json.dump(dict(STATE), open(STATE_F, 'w'), ensure_ascii=False, indent=1)
+        for _ in range(5):   # 并发写 STATE 时快照可能撞迭代,重试
+            try:
+                snap = dict(st)
+                break
+            except RuntimeError:
+                time.sleep(0.05)
+        else:
+            snap = {}
+        json.dump(snap, open(STATE_F, 'w'), ensure_ascii=False, indent=1)
 
 def state_get(k, d=None):
     with LOCK:
@@ -91,7 +97,8 @@ class TgApi:
                     resp = self.conn.getresponse()
                     data = resp.read().decode()
                     if resp.status != 200:
-                        log('tg %s HTTP %s: %s' % (method, resp.status, data[:200]))
+                        if 'message is not modified' not in data:
+                            log('tg %s HTTP %s: %s' % (method, resp.status, data[:200]))
                         if 'message is not modified' in data:
                             return {'ok': True, 'noop': True}   # 内容没变=已在目标界面,不算错误
                         self._drop()
@@ -181,9 +188,15 @@ def slot_ids():
     except Exception:
         pass
     try:
-        return sorted(int(d) for d in os.listdir(VG) if d.isdigit())
+        ids = sorted(int(d) for d in os.listdir(VG) if d.isdigit())
+        if ids:
+            return ids
     except Exception:
-        return []
+        pass
+    if not globals().get('_slot_empty_logged'):
+        globals()['_slot_empty_logged'] = True
+        log('WARN slot_ids empty: slot-map and slot dirs unreadable')
+    return []
 
 def slot_file(s, name):
     try:
@@ -339,11 +352,17 @@ def today_traffic_lines():
 
 # ---------------- 拨测 ----------------
 def dial_run(full=False):
-    res = []
-    for s in slot_ids():
+    # 真实拨测:经每槽隧道接口请求 generate_204,并行执行
+    from concurrent.futures import ThreadPoolExecutor
+    def one(s):
         egress, score, cc = slot_state(s)
-        res.append(('槽%d %s' % (s, cc), '204' if score == 100 else '000', egress))
-    return res
+        r = sh("curl -s -o /dev/null -w '%{http_code}' -m 8 --interface vpnm%d "
+               "https://www.gstatic.com/generate_204" % s, 12)
+        code = r.stdout.strip() or '000'
+        return ('槽%d %s' % (s, cc), code, egress)
+    ids = slot_ids()
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        return list(ex.map(one, ids))
 
 def dial_html(res):
     mip = main_ip()
@@ -371,8 +390,16 @@ def health_report(dial_lines=None):
     else:
         t.append('✅ 核心服务 %d/%d 运行中' % (len(SVC_CORE), len(SVC_CORE)))
     ports = listening_ports()
-    miss = [p for p in (443, 8388, 8444, 2096) if p not in ports]
-    t.append('🔌 端口监听: ' + ('✅ 全部正常' if not miss else '❌ 缺失 ' + ','.join(map(str, miss))))
+    try:
+        want = [int(e['port']) for e in
+                json.load(open('/opt/vpngate-clean/slots.json')).get('slots') or []]
+    except Exception:
+        want = []
+    miss = [p for p in want if p not in ports]
+    t.append('🔌 槽位入站端口: %s' % (
+        '⚠️ slots.json 不可读' if not want else
+        '%d/%d 监听%s' % (len(want) - len(miss), len(want),
+                          '' if not miss else ' · 缺失 ' + ','.join(map(str, miss)))))
     if dial_lines is not None:
         t.append('━━ 真实拨测 ━━')
         t.append(dial_lines)
@@ -455,7 +482,9 @@ def speed_one(target_dev, label):
 def speed_all(dev):
     out = [speed_one(None, '🚀 VPS 国际直连')]
     if dev:
-        out.append(speed_one(dev, '🌏 %s' % dev))
+        m = re.match(r'^vpnm(\d+)$', dev)
+        label = '🌏 槽%s·%s' % (m.group(1), slot_cc(int(m.group(1)))) if m else '🌏 ' + dev
+        out.append(speed_one(dev, label))
     return '\n'.join(out)
 
 # ---------------- 告警引擎 ----------------
@@ -464,8 +493,8 @@ def notify(text, important=True):
         f.write(time.strftime('%F %T ') + text.replace('\n', ' | ') + '\n')
     lt = time.localtime()
     silent = state_get('silent', True) and (1 <= lt.tm_hour < 8)
-    st = load_state()
-    if important or (st.get('important', True) and not silent):
+    # 重要告警开关关 = 全部不推;开时重要告警不受静默时段影响,普通告警受
+    if state_get('important', True) and (important or not silent):
         send('🔔 ' + text)
 
 def sample_alerts():
@@ -559,7 +588,10 @@ def alert_loop():
 
 # ---------------- 新增:封禁/登录/诊断/备份/槽位 ----------------
 def f2b_menu():
-    out = sh('fail2ban-client status sshd', 15).stdout
+    out = sh('fail2ban-client status sshd 2>/dev/null', 15).stdout
+    if 'Total banned' not in out:
+        return ('🛡 SSH 封禁管理\n⚠️ fail2ban 未运行或未安装,无封禁数据。',
+                ikb([[('🔄 刷新', 'f2b'), ('⬅️ 返回', 'm:admin')]]))
     m = re.search(r'Total banned:\s*(\d+)', out)
     bl = re.search(r'Banned IP list:\s*(.*)', out)
     iplist = bl.group(1).split() if bl and bl.group(1).strip() else []
@@ -593,7 +625,7 @@ def diag_text():
         loss = re.search(r'([\d.]+)% packet loss', r.stdout)
         avg = re.search(r'= [\d.]+/([\d.]+)/', r.stdout)
         lines.append('%s %s: 丢包 %s%% · 均值 %sms' % (name, ip, loss.group(1) if loss else '?', avg.group(1) if avg else '?'))
-    lines.append('💡 联通骨干丢包高 = 晚高峰拥塞(切 N2 Argo 或等待);全部正常 = 检查节点本身')
+    lines.append('💡 骨干丢包高 = 晚高峰拥塞(等待或换出口);全部正常 = 检查节点本身')
     return '\n'.join(lines)
 
 def top_text():
@@ -604,13 +636,20 @@ def top_text():
 def backup_file():
     ts = time.strftime('%Y%m%d-%H%M')
     f = '/opt/tgbot/vps-backup-%s.tar.gz' % ts
-    sh('tar czf %s /usr/local/s-ui/db/s-ui.db /etc/xray/config.json /etc/nftables.conf '
-       '/opt/vpngate/vpngate.env /opt/vpngate/sb-exit.json /opt/vpngate/auth.txt '
-       '/root/kp-443.txt /root/kp-8388.txt /root/kp-8444.txt '
-       '/etc/ssh/sshd_config.d/99-hardening.conf /etc/fail2ban/jail.d/sshd.local '
-       '/etc/sysctl.d/ /etc/systemd/system/vpngate-tunnel@.service /etc/systemd/system/xray.service '
-       '/etc/systemd/system/tgbot.service /etc/systemd/system/%s.service 2>/dev/null' % (f, CLOUDFLARED_SVC), 60)
-    return f if os.path.exists(f) else None
+    paths = ['/usr/local/s-ui/db/s-ui.db', '/opt/vpngate-clean/slot-map.json',
+             '/opt/vpngate-clean/slots.json', '/etc/vpngate-clean/env',
+             '/opt/tgbot/bot.env', '/opt/tgbot/state.json',
+             '/etc/nginx/conf.d/argo-vgate.conf',
+             '/etc/systemd/system/vpngate-tunnel@.service',
+             '/etc/systemd/system/vpngate-slot@.service',
+             '/etc/systemd/system/vpngate-singbox.service',
+             '/etc/systemd/system/tgbot.service',
+             '/etc/systemd/system/%s.service' % CLOUDFLARED_SVC]
+    paths = [x for x in paths if os.path.exists(x)]
+    if not paths:
+        return None
+    sh('tar czf %s %s 2>/dev/null' % (f, ' '.join(shlex.quote(x) for x in paths)), 60)
+    return f if os.path.exists(f) and os.path.getsize(f) > 0 else None
 
 def tg_file(path, caption):
     boundary = '----tgb%s' % ('%012x' % random.getrandbits(48))
@@ -654,7 +693,7 @@ PENDING = {}
 
 def ask_confirm(desc, fn, danger=False, warn=None):
     nonce = '%06x' % random.getrandbits(24)
-    PENDING[nonce] = {'fn': fn, 'desc': desc, 'expires': time.time() + 30}
+    PENDING[nonce] = {'fn': fn, 'desc': desc, 'expires': time.time() + 120}
     if not danger:
         send('🟡 确认操作: <b>%s</b>' % esc(desc), ikb([[('✅ 确认执行', 'ok:' + nonce), ('❌ 取消', 'cx:' + nonce)]]))
     else:
@@ -756,6 +795,7 @@ def m_admin():
 def svc_menu():
     btns = [('▶️ ' + s, 'q:restart:' + s) for s in SVC_CORE]
     btns.append(('▶️ 全部隧道重启', 'q:restart:multi'))
+    btns.append(('▶️ 全部核心重启', 'a:svc:restart-all'))
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
     rows.append([('⬅️ 返回', 'm:admin')])
     return ikb(rows)
@@ -795,7 +835,8 @@ HELP = ('📖 <b>使用说明</b>\n\n'
         '📈 <b>趋势测速</b>: 24 小时 CPU/内存趋势、各节点真实测速。\n\n'
         '🛡 <b>封禁管理</b>: 查看/解封 fail2ban 封禁的 IP(误封自救)。\n'
         '🌐 <b>线路诊断</b>: 一键判断卡顿是线路拥塞还是 VPS 问题。\n'
-        '📦 <b>一键备份</b>: 配置打包发到本对话(含凭据,勿转发)。\n\n'
+        '📦 <b>一键备份</b>: 配置打包发到本对话(含凭据,勿转发)。\n'
+        '🔔 <b>告警开关</b>: 重要告警关 = 全部不推;静默时段只压普通告警。\n\n'
         '🆘 <b>应急三步</b>:\n1. 体检 → 看哪个❌ → 点修复按钮\n'
         '2. 修不好 → 管理里重启对应服务\n'
         '3. 全没反应 → 服务商面板 VNC(死机只能这样救)\n\n'
@@ -819,6 +860,8 @@ def route_cb(data, qid, mid):
             val = not state_get(key, True)
             state_set(key, val)   # 写唯一状态并落盘,菜单/告警引擎立即生效
             toast = '%s: %s' % (names[key], '开' if val else '关')
+        else:
+            toast = '未知开关'
     if data in SLOW_OPS or data.startswith('sp:'):
         toast = '⏳ 已开始,结果稍后更新'
     API.call('answerCallbackQuery', {'callback_query_id': qid, 'text': toast or '✓'})
@@ -926,7 +969,7 @@ def route_cb(data, qid, mid):
             ask_confirm('拉起服务 ' + s, lambda s=s: do_action('restart:' + s), danger=False)
         elif key == 'svc:restart-all':
             def ra():
-                return do_action('restart:s-ui') + '\n' + do_action('restart:xray') + '\n' + do_action('restart:multi')
+                return '\n'.join(do_action('restart:' + x) for x in SVC_CORE + ['multi'])
             ask_confirm('重启全部核心服务', ra, danger=False)
         elif key == 'memclean':
             ask_confirm('清理内存缓存', lambda: do_action('memclean'), danger=False)
@@ -976,10 +1019,16 @@ def handle_update(u):
         chat = (cq.get('message') or {}).get('chat', {}).get('id')
         if chat != OWNER:
             return
+        if (cq.get('from') or {}).get('id') != OWNER:
+            return
         mid = (cq.get('message') or {}).get('message_id')
-        route_cb(cq.get('data', ''), cq.get('id'), mid)
+        try:
+            route_cb(cq.get('data', ''), cq.get('id'), mid)
+        except Exception as e:
+            log('route err %s: %s' % (cq.get('data'), e))
+            send('⚠️ 操作失败: %s' % esc(str(e)[:200]))
     elif msg:
-        if msg.get('chat', {}).get('id') != OWNER:
+        if msg.get('chat', {}).get('id') != OWNER or (msg.get('from') or {}).get('id') != OWNER:
             return
         txt = (msg.get('text') or '').strip()
         if '订阅' in txt or txt.lower() in ('sub', '链接'):
