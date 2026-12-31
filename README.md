@@ -4,6 +4,16 @@
   <b>简体中文</b> · <a href="README_EN.md">English</a> · <a href="README_FA.md">فارسی</a>
 </p>
 
+> **⚠️ 本分支是 `custom` 修改版，不是上游原版。** 上游原版在 `main` 分支
+> （单文件 Worker、无需任何环境变量即可部署）。`custom` 分支在此基础上加了
+> 登录鉴权、token 保护的 `clean-sub` / `bemby-sub` 订阅、机器 token API、
+> s-ui 面板反代，以及 `vps-custom/` 的 VPS 订阅层脚本；**部署前必须配置
+> 环境变量/Secret**（登录账号、订阅 token、源站地址、私有路径等），
+> 不配变量直接部署将无法登录、订阅与 API 返回 401/500。完整从零部署顺序见
+> [**CUSTOM.md**](CUSTOM.md)，VPS 侧细节见
+> [`vps-custom/README.md`](vps-custom/README.md)。下文未特别标注的
+> 功能/参数说明为上游原版行为，`custom` 的差异以 CUSTOM.md 为准。
+
 
 一个**单文件 Cloudflare Worker**：实时抓取 [VPN Gate](https://www.vpngate.net)（筑波大学学术实验项目）的公共 OpenVPN 节点，
 **自动检测每个出口 IP 的“纯净度 / 欺诈风险”**，在网页上浏览筛选，并直接输出一份可订阅的
@@ -45,7 +55,7 @@
 - 🖥️ **可选 VPS 转换层**：固定客户端入口 + 后台自动优选干净出口 + 看门狗故障切换 + IPv6 黑洞防泄漏；
   支持 10 国多地区槽位（国家粘性绑定、按实测出口国验收），订阅统一生成、刷新不跳旗。
 - 🧰 **运维配套**：完整 10 步部署教程、端到端拨测引擎、Telegram 掌上控制台（均在 `docs/`、`extras/`）。
-- ⚡ 质量画像 6 小时内存缓存、节点列表边缘缓存；质量源故障自动降级，**绝不阻断出节点**。无需 KV / D1 / 环境变量。
+- ⚡ 质量画像 6 小时内存缓存、节点列表边缘缓存；质量源故障自动降级，**绝不阻断出节点**。无需 KV / D1。环境变量：上游 `main` 分支无需；本 `custom` 分支必须配置，见 [CUSTOM.md](CUSTOM.md)。
 
 ### 继承自原项目
 - 节点浏览器：国家旗帜、主机/IP、评分、Ping 色点、速度条、在线人数、运行时长、流量、运营者、说明、TCP/UDP 徽章；
@@ -93,6 +103,10 @@
 ---
 
 ## 🚀 快速开始（只用 Worker，5 分钟）
+
+> `custom` 分支部署前先按 [CUSTOM.md](CUSTOM.md) 备好变量/Secret 并写入
+> Worker（`wrangler secret put` 或控制台），再执行下面的部署；只想零配置
+> 体验上游原版，请切到 `main` 分支。
 
 ### 方式 A：控制台粘贴（零依赖）
 1. 登录 [Cloudflare Dashboard](https://dash.cloudflare.com/) → Workers & Pages → 创建 Worker。
@@ -166,7 +180,13 @@ https://你的域名/sub?cc=JP&n=10&maxrisk=30&sort=clean
 ├── worker/
 │   ├── worker.js                 # 单文件 Worker（节点浏览器 + API + 订阅 + 质量引擎）
 │   └── wrangler.toml.example
-├── vps-relay/                    # 可选：VPS 自动优选 + 固定入口转换层
+├── CUSTOM.md                     # custom 分支说明 + 从零部署顺序（本分支必读）
+├── vps-custom/                   # custom 分支 VPS 订阅层（coordinator/槽位/订阅生成）
+│   ├── clean/                    #   协调器、订阅生成、容器内优选脚本
+│   ├── host/                     #   宿主机槽位 agent、sing-box 配置生成、策略路由
+│   ├── console/                  #   可选本地控制台
+│   └── systemd/                  #   slot/tunnel/sing-box/cloudflared 单元
+├── vps-relay/                    # 上游可选：VPS 自动优选 + 固定入口转换层
 │   ├── bestip_refresh.py/.sh     # 日本槽纯净优选器（Worker 优先，官方 CSV 兜底）
 │   ├── build_running.sh          # 由候选拼出 running.ovpn（缺失时自举）
 │   ├── ovpn-up.sh / ovpn-down.sh # 策略路由 up/down（v4+v6）
