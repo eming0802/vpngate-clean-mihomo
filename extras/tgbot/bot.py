@@ -742,8 +742,9 @@ def sub_text():
     n = len(slot_ids())
     return ('📩 <b>默认订阅 /sub</b>(%d 槽中实测严格100分的节点,'
             '理想 %d 个,少于 %d 不凑数)\n\n' % (n, n, n)
-            + '<code>' + html.escape(SUB_URL or 'https://sub.example.com/sub.yaml?token=<SUB_TOKEN>') + '</code>\n\n'
-            '💡 换新设备:把这条链接粘进客户端即可')
+            + ('<code>' + html.escape(SUB_URL) + '</code>\n\n' if SUB_URL
+               else '⚠️ 未配置 SUB_URL(在 bot.env 设置真实订阅链接后重启)\n\n')
+            + '💡 换新设备:把这条链接粘进客户端即可')
 def m_admin():
     # 两列紧凑布局:12 项 6 行,手机一屏看完,功能不丢
     return ikb([[('🖥 服务管理', 'svc'), ('🌏 节点切换', 'node')],
