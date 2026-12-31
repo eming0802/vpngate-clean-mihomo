@@ -1,6 +1,6 @@
 # vps-custom — VPS 侧 20 槽订阅层（已脱敏）
 
-20 个多地区槽位、严格 100 分、唯一订阅的 VPS 侧脚本。仓库不存
+20 个多地区槽位、严格 100 分、默认订阅的 VPS 侧脚本。仓库不存
 token、私有路径、订阅 URL 或节点 UUID；运行时值只存在于 VPS。
 整体部署顺序见 [`../CUSTOM.md`](../CUSTOM.md)。
 
@@ -14,10 +14,25 @@ token、私有路径、订阅 URL 或节点 UUID；运行时值只存在于 VPS�
   `VPNGATE_CC` 缺失不默认任何国家，该槽直接判不健康。
 - 出口与候选 IP 不一致时对真实出口重算：仍须 100 分且欺诈分
   < 25 才接受，否则拒绝该候选继续试下一个。
-- 唯一订阅只输出实测合格节点，理想 20，少于 20 逐槽说明原因。
+- 默认订阅只输出实测合格节点，理想 20，少于 20 逐槽说明原因。
 - 欺诈分覆盖全部 20 槽，连续两次 ≥ 25 在绑定国内严格重选。
 - s-ui 登记全部 20 个 outbound：WS path 匹配、缺失补登、多余
   删除、标题顺序同步、options 以 BLOB 写入。
+
+## 自定义教程
+
+- 槽位数：`VPNGATE_SLOT_COUNT`（默认 20）。增槽先补槽位
+  目录/入口凭据/入站/ingress，减槽先退役并同步
+  slots.json 与 slot-map.json；数量三处一致才生成订阅。
+- 单国上限（日韩配比）：`VPNGATE_MAX_PER_COUNTRY`
+  （默认 8，即 20 槽日韩各最多 8）。改后存量超限逐步迁出。
+- 主槽+多地区：slot-map.json 中给固定槽加 `"main": true`
+  并指定 country；主槽只在本国内重选、不换国、不参与
+  多样性迁移，其余槽为多地区槽。删标记即恢复多地区。
+- 增加订阅：Worker 默认 `/sub`；额外订阅在 Worker 用 Secret
+  `SUBSCRIPTIONS_JSON` 配置（见 `../CUSTOM.md`「增加订阅」），
+  VPS 侧只需为每条额外订阅准备源站三件套文件
+  （`<prefix>.yaml/.txt/.json`），生成方式自定。
 
 ## 目录布局
 
@@ -97,7 +112,7 @@ Worker `API_TOKEN` 相同；每槽 `vpngate.env` 用
 ```
 
 `subfile` 基名决定生成文件（`/www/wwwroot/vpngate-sub/clean.*`），
-Worker `CLEAN_SUB_PREFIX` 在源站映射到它。
+Worker `SUB_PREFIX`（旧名 `CLEAN_SUB_PREFIX` 兼容）在源站映射到它。
 
 ### `slot-map.json`（600）
 
@@ -183,15 +198,4 @@ s-ui。首次运行后查 `coordinator.log` 的同步记录。
    20 个 `vpngate-slot@<i>`、`cloudflared-vpngate-argo`；
    不要开机启用 `vpngate-tunnel@<i>`（agent 刷新后拉起）。
 7. 加 cron；手工跑一次 `sync_subscriptions.py`，确认订阅文件与
-   逐槽合格/排除说明；验证 Worker `/clean-sub` 节点数与之一致。
-
-## 自定义教程
-
-- 槽位数：`VPNGATE_SLOT_COUNT`（默认 20）。增槽先补槽位
-  目录/入口凭据/入站/ingress，减槽先退役并同步
-  slots.json 与 slot-map.json；数量三处一致才生成订阅。
-- 单国上限（日韩配比）：`VPNGATE_MAX_PER_COUNTRY`
-  （默认 8，即 20 槽日韩各最多 8）。改后存量超限逐步迁出。
-- 主槽+多地区：slot-map.json 中给固定槽加 `"main": true`
-  并指定 country；主槽只在本国内重选、不换国、不参与
-  多样性迁移，其余槽为多地区槽。删标记即恢复多地区。
+   逐槽合格/排除说明；验证 Worker `/sub` 节点数与之一致。

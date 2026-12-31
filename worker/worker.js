@@ -5,9 +5,11 @@ const HTML_PAGE = "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset
 //   /  /index.html   节点浏览器（表格含“纯净度”列，单节点/批量转 Mihomo）
 //   /api/servers     实时节点 JSON（边缘缓存；每节点附 quality 风险画像）
 //   /api/scam        出口欺诈分查询（机器 token）
-//   /clean-sub[.yaml|.txt|.json]  唯一订阅：20 槽中实测严格 100 分的节点
+//   /sub[.yaml|.txt|.json]  默认订阅：20 槽中实测严格 100 分的节点
 //       （clean=100、proxy=false、hosting=false、出口国=绑定国），
 //       理想 20 个，少于 20 时逐槽可说明，绝不凑数；token 鉴权。
+//       /clean-sub 为兼容旧链接的别名；还可用 SUBSCRIPTIONS_JSON
+//       自行增加订阅（每条独立路径/token/源站文件前缀）。
 // 质量源: ip-api.com 批量接口；画像内存缓存6h，故障时 quality=null，
 //         分数缺失/异常的节点一律不合格（fail-closed）
 // ============================================================
@@ -164,6 +166,106 @@ async function handleLogin(request, env, url) {
     { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
 }
 
+
+// ------------------------------------------------------------
+// 订阅路由：默认 /sub，/clean-sub 兼容别名，可用
+// SUBSCRIPTIONS_JSON（Secret）自行增加。默认订阅 token 用
+// SUB_TOKEN，源站文件前缀用 SUB_PREFIX（兼容旧 CLEAN_SUB_PREFIX）。
+// 额外订阅每条独立 token 与源站前缀，格式见 CUSTOM.md。
+// ------------------------------------------------------------
+const SUB_FORMATS = {
+  yaml: 'text/yaml; charset=utf-8',
+  txt: 'text/plain; charset=utf-8',
+  json: 'application/json; charset=utf-8',
+};
+const SUB_RESERVED_PATHS = new Set([
+  '/sub', '/clean-sub', '/login', '/logout', '/index.html', '/api',
+]);
+function validSubscriptionPath(path) {
+  return typeof path === 'string' &&
+    /^\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(path) &&
+    !SUB_RESERVED_PATHS.has(path);
+}
+function validSubscriptionPrefix(prefix) {
+  return typeof prefix === 'string' && prefix.length > 1 &&
+    prefix.length <= 512 && prefix.startsWith('/') &&
+    !prefix.endsWith('/') && !prefix.includes('//') &&
+    !prefix.includes('\\') && !/[?#\x00-\x1f\x7f]/.test(prefix) &&
+    !/\.(yaml|txt|json)$/i.test(prefix) &&
+    prefix.split('/').every((seg) => seg !== '.' && seg !== '..') &&
+    /^\/[A-Za-z0-9._~/-]+$/.test(prefix);
+}
+const SUB_RESERVED_ENV = new Set([
+  'AUTH_USER', 'AUTH_PASS', 'API_TOKEN', 'SUB_TOKEN', 'SUB_PREFIX',
+  'CLEAN_SUB_PREFIX', 'SUBSCRIPTIONS_JSON', 'UPSTREAM_ORIGIN',
+  'SUI_PATH', 'SUI_HOST', 'PUBLIC_ORIGIN',
+]);
+function subscriptionConfigValue(env, entry, valueKey, envKey) {
+  if (typeof entry[valueKey] === 'string' && entry[valueKey]) {
+    return entry[valueKey];
+  }
+  const name = entry[envKey];
+  if (typeof name === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(name) &&
+      !SUB_RESERVED_ENV.has(name) &&
+      typeof env[name] === 'string') {
+    return env[name];
+  }
+  return '';
+}
+function subscriptionRoutes(env) {
+  const routes = new Map();
+  const fallback = {
+    token: typeof env.SUB_TOKEN === 'string' ? env.SUB_TOKEN : '',
+    prefix: env.SUB_PREFIX || env.CLEAN_SUB_PREFIX || '',
+  };
+  routes.set('/sub', fallback);
+  routes.set('/clean-sub', fallback); // 兼容旧链接；新链接默认 /sub
+
+  let extra = env.SUBSCRIPTIONS_JSON;
+  if (typeof extra === 'string' && extra.trim()) {
+    try { extra = JSON.parse(extra); } catch (e) { extra = null; }
+  }
+  let entries = [];
+  if (Array.isArray(extra)) {
+    entries = extra;
+  } else if (extra && typeof extra === 'object') {
+    entries = Object.entries(extra).map(([path, cfg]) => (
+      cfg && typeof cfg === 'object' ? { ...cfg, path } : null
+    ));
+  }
+  for (const entry of entries.slice(0, 32)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const path = entry.path;
+    if (!validSubscriptionPath(path) || routes.has(path)) continue;
+    const token = subscriptionConfigValue(env, entry, 'token', 'token_env');
+    const prefix = subscriptionConfigValue(env, entry, 'prefix', 'prefix_env');
+    if (!token || token.length > 512 || !validSubscriptionPrefix(prefix)) {
+      continue; // 配置无效的额外订阅 fail-closed，不影响默认订阅
+    }
+    routes.set(path, { token, prefix });
+  }
+  return routes;
+}
+function matchSubscription(pathname, routes) {
+  for (const [base, cfg] of routes) {
+    if (pathname === base) return { base, cfg, format: null };
+    if (pathname.startsWith(base + '.')) {
+      const format = pathname.slice(base.length + 1);
+      if (Object.prototype.hasOwnProperty.call(SUB_FORMATS, format)) {
+        return { base, cfg, format };
+      }
+    }
+  }
+  return null;
+}
+function subscriptionFormat(request, matched) {
+  if (matched.format) return matched.format;
+  const ua = (request.headers.get('User-Agent') || '').toLowerCase();
+  if (/clash|mihomo|meta|flclash|stash/.test(ua)) return 'yaml';
+  if (/sing-box|singbox|sfa|sfi|sfm/.test(ua)) return 'json';
+  return 'txt';
+}
+
 export default {
   async fetch(request, env, ctx) {
     try { return await this._fetch(request, env, ctx); }
@@ -177,7 +279,8 @@ export default {
     // Public origin is the origin actually being accessed (main domain or
     // the s-ui subdomain); PUBLIC_ORIGIN is kept only as a legacy fallback.
     const publicOrigin = url.origin;
-    const cleanSubPrefix = env.CLEAN_SUB_PREFIX || '';
+    const subscriptions = subscriptionRoutes(env);
+    const matchedSub = matchSubscription(p, subscriptions);
     // s-ui subdomain root -> private panel path (host via SUI_HOST env).
     if (env.SUI_HOST && suiPath && url.hostname === env.SUI_HOST && p === '/') {
       return new Response(null, { status: 307, headers: { 'Location': suiPath + '/', 'cache-control': 'no-store' } });
@@ -222,11 +325,13 @@ export default {
       try { return await handleServersApi(request, ctx, env); }
       catch (err) { console.error(err); return new Response('Worker error', { status: 500, headers: { 'cache-control': 'no-store' } }); }
     }
-    const isCleanSub = p === '/clean-sub' || p.startsWith('/clean-sub.');
-    if (isCleanSub) {
-      const want = env.SUB_TOKEN;
+    if (matchedSub) {
+      const want = matchedSub.cfg.token;
       const tokenOk = want && safeEqual(url.searchParams.get('token') || '', want);
       if (!tokenOk) return new Response('Unauthorized', { status: 401, headers: { 'cache-control': 'no-store' } });
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        return new Response('Method Not Allowed', { status: 405, headers: { 'allow': 'GET, HEAD', 'cache-control': 'no-store' } });
+      }
     } else if (p === '/login') {
       return await handleLogin(request, env, url);
     } else if (p === '/logout') {
@@ -240,9 +345,30 @@ export default {
       return new Response('Unauthorized', { status: 401, headers: { 'cache-control': 'no-store' } });
     }
     try {
-      let cleanSub = {'/clean-sub.yaml':['yaml','text/yaml; charset=utf-8'],'/clean-sub.txt':['txt','text/plain; charset=utf-8'],'/clean-sub.json':['json','application/json; charset=utf-8']}[p];
-      if (p === '/clean-sub') { const ua = (request.headers.get('User-Agent')||'').toLowerCase(); cleanSub = /clash|mihomo|meta|flclash|stash/.test(ua) ? ['yaml','text/yaml; charset=utf-8'] : /sing-box|singbox|sfa|sfi|sfm/.test(ua) ? ['json','application/json; charset=utf-8'] : ['txt','text/plain; charset=utf-8']; }
-      if (cleanSub) { if (!upstreamOrigin || !cleanSubPrefix) return new Response('clean subscription upstream not configured', {status:500}); const up = await fetch(upstreamOrigin + cleanSubPrefix + '.' + cleanSub[0], {cf:{cacheTtl:0,cacheEverything:false}}); if (!up.ok) return new Response('upstream ' + up.status, {status:502}); return new Response(await up.text(), {headers:{'content-type':cleanSub[1],'cache-control':'no-store'}}); }
+      if (matchedSub) {
+        const format = subscriptionFormat(request, matchedSub);
+        const prefix = matchedSub.cfg.prefix;
+        if (!upstreamOrigin || !validSubscriptionPrefix(prefix)) {
+          return new Response('subscription upstream not configured', { status: 500, headers: { 'cache-control': 'no-store' } });
+        }
+        const up = await fetch(upstreamOrigin + prefix + '.' + format, {
+          method: 'GET',
+          redirect: 'manual',
+          cf: { cacheTtl: 0, cacheEverything: false },
+        });
+        if (!up.ok) return new Response('upstream ' + up.status, { status: 502, headers: { 'cache-control': 'no-store' } });
+        const body = request.method === 'HEAD' ? null : await up.text();
+        const headers = {
+          'content-type': SUB_FORMATS[format],
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        };
+        const upstreamLength = up.headers.get('content-length');
+        if (request.method === 'HEAD' && upstreamLength) {
+          headers['content-length'] = upstreamLength;
+        }
+        return new Response(body, { headers });
+      }
       if (p === '/api/servers') return await handleServersApi(request, ctx, env);
       if (p === '/' || p === '/index.html') {
         return new Response(HTML_PAGE, {

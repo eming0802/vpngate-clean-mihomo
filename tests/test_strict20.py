@@ -63,13 +63,13 @@ class CoordinatorChooseTest(unittest.TestCase):
         cc, _ = self.coord.choose_replacement(pool, {'KR': 2}, {}, 1000, set())
         self.assertEqual(cc, 'JP')
 
-    def test_country_cap_nine_hard(self):
+    def test_country_cap_eight_hard(self):
         pool = {'JP': [row('1.1.1.1', 'JP')], 'KR': [row('2.2.2.2', 'KR')]}
         cc, _ = self.coord.choose_replacement(
-            pool, {'JP': 9, 'KR': 8}, {}, 1000, set())
+            pool, {'JP': 8, 'KR': 7}, {}, 1000, set())
         self.assertEqual(cc, 'KR')
         self.assertIsNone(self.coord.choose_replacement(
-            pool, {'JP': 9, 'KR': 9}, {}, 1000, set()))
+            pool, {'JP': 8, 'KR': 8}, {}, 1000, set()))
 
     def test_cooldown_excludes_country(self):
         pool = {'JP': [row('1.1.1.1', 'JP')], 'KR': [row('2.2.2.2', 'KR')]}
@@ -498,11 +498,22 @@ class InitMigrateTest(unittest.TestCase):
 
 
 class WorkerTest(unittest.TestCase):
-    def test_unique_subscription_auth(self):
+    def test_default_and_extra_subscription_auth(self):
         harness = r"""
 import worker from %s;
 const env = {AUTH_USER:'u', AUTH_PASS:'p', SUB_TOKEN:'test-token',
-  API_TOKEN:'machine', CLEAN_SUB_PREFIX:'/priv/clean',
+  API_TOKEN:'machine', SUB_PREFIX:'/priv/default', CLEAN_SUB_PREFIX:'/priv/clean',
+  FAMILY_TOKEN:'family-token', FAMILY_PREFIX:'/priv/family',
+  SUBSCRIPTIONS_JSON: JSON.stringify([
+    {path:'/family', token_env:'FAMILY_TOKEN', prefix_env:'FAMILY_PREFIX'},
+    {path:'/direct', token:'direct-token', prefix:'/priv/direct'},
+    {path:'/sub', token:'override', prefix:'/priv/override'},
+    {path:'/clean-sub', token:'override', prefix:'/priv/override'},
+    {path:'/login', token:'x', prefix:'/priv/login'},
+    {path:'/bad..path', token:'x', prefix:'/priv/bad'},
+    {path:'/traversal', token:'x', prefix:'/../secret'},
+    {path:'/family', token:'duplicate', prefix:'/priv/duplicate'},
+  ]),
   UPSTREAM_ORIGIN:'https://origin.example.com'};
 let upstream = [];
 globalThis.fetch = async (url) => {
@@ -510,22 +521,28 @@ globalThis.fetch = async (url) => {
   return new Response('proxies: []\n', {status:200});
 };
 const ctx = {waitUntil(){}};
-async function req(path, headers={}) {
+async function req(path, headers={}, method='GET') {
   const r = await worker.fetch(new Request('https://sub.example.com'+path,
-    {headers}), env, ctx);
+    {headers, method}), env, ctx);
   return [r.status, await r.text()];
 }
 const out = {};
-out.noToken = await req('/clean-sub.yaml');
-out.badToken = await req('/clean-sub.yaml?token=nope');
-out.yaml = await req('/clean-sub.yaml?token=test-token');
-out.txt = await req('/clean-sub.txt?token=test-token');
-out.json = await req('/clean-sub.json?token=test-token');
-out.uaYaml = await req('/clean-sub?token=test-token', {'User-Agent':'clash-meta'});
+out.noToken = await req('/sub.yaml');
+out.badToken = await req('/sub.yaml?token=nope');
+out.yaml = await req('/sub.yaml?token=test-token');
+out.txt = await req('/sub.txt?token=test-token');
+out.json = await req('/sub.json?token=test-token');
+out.uaYaml = await req('/sub?token=test-token', {'User-Agent':'clash-meta'});
+out.cleanCompat = await req('/clean-sub.yaml?token=test-token');
+out.head = await req('/sub.yaml?token=test-token', {}, 'HEAD');
+out.family = await req('/family.yaml?token=family-token');
+out.familyWrongToken = await req('/family.yaml?token=test-token');
+out.direct = await req('/direct.json?token=direct-token');
+out.overrideRejected = await req('/sub.yaml?token=override');
+out.traversal = await req('/traversal.yaml?token=x');
+out.post = await req('/sub.yaml?token=test-token', {}, 'POST');
 out.oldPath = await req('/' + 'bem' + 'by-sub.yaml?token=test-token');
-out.genericSub = await req('/sub');
-out.genericSubAuth = await req('/sub',
-  {Authorization:'Basic '+btoa('u:p')});
+out.unknown = await req('/unknown-sub.yaml?token=test-token');
 out.upstream = upstream;
 console.log(JSON.stringify(out));
 """ % json.dumps('file://' + os.path.join(ROOT, 'worker/worker.js'))
@@ -543,11 +560,73 @@ console.log(JSON.stringify(out));
         self.assertEqual(out['txt'][0], 200)
         self.assertEqual(out['json'][0], 200)
         self.assertEqual(out['uaYaml'][0], 200)
+        self.assertEqual(out['cleanCompat'][0], 200)
+        self.assertEqual(out['family'][0], 200)
+        self.assertEqual(out['familyWrongToken'][0], 401)
+        self.assertEqual(out['direct'][0], 200)
+        self.assertEqual(out['overrideRejected'][0], 401)
+        self.assertNotEqual(out['traversal'][0], 200)
+        self.assertEqual(out['post'][0], 405)
         self.assertNotEqual(out['oldPath'][0], 200)
         self.assertNotIn('proxies', out['oldPath'][1])
-        self.assertNotEqual(out['genericSub'][0], 200)
-        self.assertEqual(out['genericSubAuth'][0], 404)
-        self.assertTrue(all('/priv/clean.' in u for u in out['upstream']))
+        self.assertNotEqual(out['unknown'][0], 200)
+        self.assertEqual(out['head'], [200, ''])
+        self.assertTrue(any('/priv/default.yaml' in u for u in out['upstream']))
+        self.assertFalse(any('/priv/clean.' in u for u in out['upstream']))
+        self.assertTrue(any('/priv/family.yaml' in u for u in out['upstream']))
+        self.assertTrue(any('/priv/direct.json' in u for u in out['upstream']))
+        self.assertFalse(any('override' in u or 'duplicate' in u or
+                             'secret' in u for u in out['upstream']))
+
+        harness2 = r"""
+import worker from %s;
+const base = {AUTH_USER:'u', AUTH_PASS:'p', SUB_TOKEN:'test-token',
+  API_TOKEN:'machine', CLEAN_SUB_PREFIX:'/priv/clean',
+  UPSTREAM_ORIGIN:'https://origin.example.com'};
+let mode = 'ok'; let upstream = [];
+globalThis.fetch = async (url) => {
+  upstream.push(String(url));
+  if (mode === 'fail') return new Response('no', {status:503});
+  if (mode === 'redirect') return new Response('', {status:302,
+    headers:{location:'https://evil.example.com/x'}});
+  return new Response('proxies: []\n', {status:200});
+};
+const ctx = {waitUntil(){}};
+async function req(env, path) {
+  const r = await worker.fetch(new Request('https://sub.example.com'+path), env, ctx);
+  return [r.status, await r.text()];
+}
+const out = {};
+out.objectForm = await req({...base, SUBSCRIPTIONS_JSON:
+  JSON.stringify({'/family':{token:'fam', prefix:'/priv/family'}})},
+  '/family.yaml?token=fam');
+out.objectPathOverride = await req({...base, SUBSCRIPTIONS_JSON:
+  JSON.stringify({'/family':{path:'/evil', token:'fam', prefix:'/priv/family'}})},
+  '/evil.yaml?token=fam');
+out.reservedEnv = await req({...base, SUBSCRIPTIONS_JSON:
+  JSON.stringify([{path:'/family', token_env:'API_TOKEN', prefix:'/priv/family'}])},
+  '/family.yaml?token=machine');
+out.invalidJsonDefault = await req({...base,
+  SUBSCRIPTIONS_JSON:'{broken'}, '/sub.yaml?token=test-token');
+mode = 'fail';
+out.upstreamFail = await req(base, '/sub.yaml?token=test-token');
+mode = 'redirect';
+out.upstreamRedirect = await req(base, '/sub.yaml?token=test-token');
+out.upstream = upstream;
+console.log(JSON.stringify(out));
+""" % json.dumps('file://' + os.path.join(ROOT, 'worker/worker.js'))
+        with tempfile.NamedTemporaryFile('w', suffix='.mjs', delete=False) as f:
+            f.write(harness2); path = f.name
+        r = subprocess.run(['node', path], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(out['objectForm'][0], 200)
+        self.assertNotEqual(out['objectPathOverride'][0], 200)
+        self.assertNotEqual(out['reservedEnv'][0], 200)
+        self.assertEqual(out['invalidJsonDefault'][0], 200)
+        self.assertEqual(out['upstreamFail'][0], 502)
+        self.assertEqual(out['upstreamRedirect'][0], 502)
+        self.assertFalse(any('evil.example.com' in u for u in out['upstream']))
 
 
 class TgBotTest(unittest.TestCase):

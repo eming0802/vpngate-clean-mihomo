@@ -2,7 +2,9 @@
 
 把 VPNGate 志愿者节点变成一组**固定入口、自动维护**的住宅出口：
 一台 VPS 上跑 20 个槽位，每槽绑定一个国家、自动挑选实测合格的
-出口，对外只提供**唯一订阅** `/clean-sub`（YAML / TXT / JSON）。
+出口，对外默认提供订阅 `/sub`（YAML / TXT / JSON），也可自行增加订阅。
+
+> **自定义入口**：槽位数、日韩配比、主槽+多地区、增加订阅，见下方「自定义」章节（目录结构之前）。
 
 ## 默认方案（可自定义）
 
@@ -15,7 +17,7 @@
   一律判不合格（fail-closed），不存在任何降分接受。
 - 出口 IP 与候选 IP 不一致时，候选分数不转移：对真实出口重新评分，
   仍须恰好 100 分并通过欺诈分门（< 25）才接受。
-- **唯一订阅** `/clean-sub`：只输出当下实测合格的 100 分节点，
+- **默认订阅** `/sub`：只输出当下实测合格的 100 分节点，
   理想 20 个；少于 20 是正常状态（有槽尚未验证合格），生成日志会
   逐槽说明排除原因，**绝不凑数**。
 - 欺诈分覆盖全部 20 槽：出口欺诈分连续两次 ≥ 25 判定为脏，
@@ -34,7 +36,7 @@ VPS 20 槽 ─ 每槽:候选刷新(bestip_refresh) → 严格挑选(pick_strict)
           ├─ 协调器(coordinator):释放/换国/多样性/欺诈分/s-ui 登记
           └─ 订阅生成(gen-clean-sub) → 源站文件
                           │
-Worker /clean-sub?token=… ──> 客户端(Mihomo / sing-box / 通用)
+Worker /sub?token=… ──> 客户端(Mihomo / sing-box / 通用)
 ```
 
 纯净度评分（Worker 与 VPS 共用同一公式）：以 ip-api 的
@@ -71,44 +73,11 @@ unreachable/blackhole，标记流量被拒，绝不回落主路由泄露。
    ```
 
 4. 生成 sing-box 配置、安装路由规则与 systemd 单元、加协调器 cron。
-5. 订阅：`https://sub.example.com/clean-sub.yaml?token=<SUB_TOKEN>`
+5. 默认订阅：`https://sub.example.com/sub.yaml?token=<SUB_TOKEN>`
    （`.txt` / `.json` 同理；无扩展名时按客户端 UA 自动选格式）。
 
 节点浏览器在 Worker 根路径（登录后可见），可查看每节点纯净度并
 手动转换单个 OpenVPN 配置；每国择优同样只取严格 100 分节点。
-
-## 目录结构
-
-```text
-worker/                 Cloudflare Worker(节点浏览器/API/唯一订阅/s-ui 反代)
-vps-custom/
-  clean/                协调器、候选刷新、严格挑选、出口验证、订阅生成
-  host/                 槽位 agent、sing-box 生成、路由规则、初始化/迁移脚本
-  systemd/              槽位/隧道/sing-box/路由/cloudflared 单元
-extras/tgbot/           Telegram 掌上控制台(20 槽)
-CUSTOM.md               custom 分支部署顺序
-```
-
-## 🙏 致谢
-
-- **[RememberOurPromise/OpenVPNGate4Mihomo](https://github.com/RememberOurPromise/OpenVPNGate4Mihomo)** —— 本项目的起点。
-  其 Worker 抓取解析、OpenVPN→Mihomo 字段映射思路与节点浏览器前端在本项目中被沿用与扩展（原项目采用 The Unlicense / 公共领域）。
-- **[VPN Gate Academic Experiment](https://www.vpngate.net)**，日本筑波大学（University of Tsukuba）的公益公共 VPN 学术项目，由全球志愿者提供节点。
-- **[Mihomo（Clash.Meta）](https://github.com/MetaCubeX/mihomo)** 及其 [OpenVPN 配置文档](https://wiki.metacubex.one/config/proxies/openvpn/)。
-- IP 画像数据来自 [ip-api.com](https://ip-api.com)。
-
-## 👥 Authors
-本项目由 [**@ZJH233-tech**](https://github.com/ZJH233-tech) 与 **Doubao AI** 共同设计、开发与调试完成。
-
-## ⚠️ 免责声明
-- VPN Gate 是大学学术实验项目，公共节点由第三方志愿者提供，**可用性、速度、纯净度随时波动**，请自行承担使用风险。
-- “纯净度/风险分”仅依据公开可查的 IP 类型信号做启发式评估，**不构成对节点安全性、合法性或匿名性的保证**；
-  即使评分干净，也**不要**通过公共中继登录支付、银行等敏感账号。
-- 请遵守你所在国家 / 地区及出口节点所在地的法律法规，本项目仅供学习与网络研究使用。
-- 本项目与 VPN Gate、Cloudflare、ip-api、Mihomo 均无官方关联。
-
-## 📄 License
-[MIT](./LICENSE)。衍生自 Unlicense（公共领域）的原项目，衍生部分以 MIT 发布。
 
 ## 自定义：槽位数、日韩配比、主槽+多地区
 
@@ -133,3 +102,59 @@ CUSTOM.md               custom 分支部署顺序
   不参与多样性迁移；多地区槽照常多样性优先换国。
   去掉 `"main": true` 即恢复为普通多地区槽。
   例：`{"slot": 0, "country": "JP", "main": true, "offset": 0}`。
+
+### 增加订阅
+
+默认只有一条订阅 `/sub`（`/clean-sub` 是兼容旧链接的别名，
+同一 token、同一份节点）。想再加一条独立订阅（独立路径、
+独立 token、独立源站文件），不用改代码：在 Worker 上设置
+Secret `SUBSCRIPTIONS_JSON`，例如增加 `/family`：
+
+```bash
+wrangler secret put SUBSCRIPTIONS_JSON
+# 粘贴一行 JSON（token/prefix 换成自己的随机值）：
+# [{"path":"/family","token":"<随机token>","prefix":"/private/family"}]
+```
+
+然后在源站放好该前缀的三件套文件
+（`/private/family.yaml/.txt/.json`，由你自己的生成脚本维护），
+客户端用 `https://sub.example.com/family.yaml?token=<该token>`
+即可；无扩展名时同样按 UA 自动选格式。也可以把 token/前缀
+分别存成独立 Secret，配置里写
+`{"path":"/family","token_env":"FAMILY_TOKEN","prefix_env":"FAMILY_PREFIX"}`。
+路径只能是单段字母/数字/`-`/`_`，不能占用 `/sub`、`/clean-sub`、
+`/login` 等保留路径；配置无效的条目会被忽略（不影响默认订阅）。
+完整说明见 [CUSTOM.md](./CUSTOM.md)。
+
+## 目录结构
+
+```text
+worker/                 Cloudflare Worker(节点浏览器/API/订阅/s-ui 反代)
+vps-custom/
+  clean/                协调器、候选刷新、严格挑选、出口验证、订阅生成
+  host/                 槽位 agent、sing-box 生成、路由规则、初始化/迁移脚本
+  systemd/              槽位/隧道/sing-box/路由/cloudflared 单元
+extras/tgbot/           Telegram 掌上控制台(20 槽)
+CUSTOM.md               部署顺序与订阅配置
+```
+
+## 🙏 致谢
+
+- **[RememberOurPromise/OpenVPNGate4Mihomo](https://github.com/RememberOurPromise/OpenVPNGate4Mihomo)** —— 本项目的起点。
+  其 Worker 抓取解析、OpenVPN→Mihomo 字段映射思路与节点浏览器前端在本项目中被沿用与扩展（原项目采用 The Unlicense / 公共领域）。
+- **[VPN Gate Academic Experiment](https://www.vpngate.net)**，日本筑波大学（University of Tsukuba）的公益公共 VPN 学术项目，由全球志愿者提供节点。
+- **[Mihomo（Clash.Meta）](https://github.com/MetaCubeX/mihomo)** 及其 [OpenVPN 配置文档](https://wiki.metacubex.one/config/proxies/openvpn/)。
+- IP 画像数据来自 [ip-api.com](https://ip-api.com)。
+
+## 👥 Authors
+本项目由 [**@ZJH233-tech**](https://github.com/ZJH233-tech) 与 **Doubao AI** 共同设计、开发与调试完成。
+
+## ⚠️ 免责声明
+- VPN Gate 是大学学术实验项目，公共节点由第三方志愿者提供，**可用性、速度、纯净度随时波动**，请自行承担使用风险。
+- “纯净度/风险分”仅依据公开可查的 IP 类型信号做启发式评估，**不构成对节点安全性、合法性或匿名性的保证**；
+  即使评分干净，也**不要**通过公共中继登录支付、银行等敏感账号。
+- 请遵守你所在国家 / 地区及出口节点所在地的法律法规，本项目仅供学习与网络研究使用。
+- 本项目与 VPN Gate、Cloudflare、ip-api、Mihomo 均无官方关联。
+
+## 📄 License
+[MIT](./LICENSE)。衍生自 Unlicense（公共领域）的原项目，衍生部分以 MIT 发布。

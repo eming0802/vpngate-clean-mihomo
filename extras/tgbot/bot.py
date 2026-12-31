@@ -4,15 +4,16 @@
 
 槽位 id 从 /opt/vpngate-clean/slot-map.json 读取(恰好 20 个,迁移后
 可稀疏);状态读每槽目录的 egress.txt/exit_cc.txt/score.txt。
-唯一订阅 /clean-sub。白名单/确认/告警机制同旧版。
+默认订阅 /sub（兼容 /clean-sub）。白名单/确认/告警机制同旧版。
 """
-import base64, http.client, json, os, random, re, sqlite3, subprocess, threading, time, urllib.request
+import base64, html, http.client, json, os, random, re, shlex, sqlite3, subprocess, threading, time, urllib.request
 
 BASE = '/opt/tgbot'
 OWNER = int(open(BASE + '/owner').read().strip())
 TOKEN = open(BASE + '/token').read().strip()
 STATE_F = BASE + '/state.json'
-CLEAN_SUB_URL = os.environ.get('CLEAN_SUB_URL', '')
+SUB_URL = os.environ.get('SUB_URL', '') or os.environ.get('CLEAN_SUB_URL', '')
+CLEAN_SUB_URL = SUB_URL  # 兼容旧环境变量名
 SLOT_COUNT = 20
 DB_F = BASE + '/data.db'
 VG = '/opt/vpngate-host/slots'
@@ -660,13 +661,13 @@ def act_run(cmd, timeout=90):
     return (r.stdout + r.stderr).strip()[-800:] or '(无输出)'
 
 def sub_check():
-    if not CLEAN_SUB_URL:
-        return '未配置 CLEAN_SUB_URL,无法自检唯一订阅 /clean-sub'
-    r = sh('curl -s -m 15 "%s"' % CLEAN_SUB_URL, 25)
+    if not SUB_URL:
+        return '未配置 SUB_URL,无法自检默认订阅 /sub'
+    r = sh('curl -s -m 15 -- ' + shlex.quote(SUB_URL), 25)
     if r.returncode != 0 or not r.stdout:
-        return '❌ /clean-sub 拉取失败'
+        return '❌ /sub 拉取失败'
     n = r.stdout.count('  - name:')
-    return '%s /clean-sub: %d 个节点(理想 20,少于 20 表示有槽未实测合格,不凑数)' % (
+    return '%s /sub: %d 个节点(理想 20,少于 20 表示有槽未实测合格,不凑数)' % (
         '✅' if 0 < n <= SLOT_COUNT else '❌', n)
 
 def node_status():
@@ -683,9 +684,9 @@ M_MAIN = [[('🩺 一键体检', 'health:dial'), ('📊 实时面板', 'panel')]
           [('📩 订阅链接', 'subs')],
           [('🔔 告警中心', 'm:alerts'), ('ℹ️ 帮助', 'help')]]
 
-SUB_TEXT = ('📩 <b>唯一订阅 /clean-sub</b>(20 槽中实测严格100分的节点,'
+SUB_TEXT = ('📩 <b>默认订阅 /sub</b>(20 槽中实测严格100分的节点,'
             '理想 20 个,少于 20 不凑数)\n\n'
-            '<code>' + (CLEAN_SUB_URL or 'https://sub.example.com/clean-sub.yaml?token=<SUB_TOKEN>') + '</code>\n\n'
+            '<code>' + html.escape(SUB_URL or 'https://sub.example.com/sub.yaml?token=<SUB_TOKEN>') + '</code>\n\n'
             '💡 换新设备:把这条链接粘进客户端即可')
 def m_admin():
     return ikb([[('🖥 服务管理', 'svc')], [('🌏 节点切换', 'node')], [('🛡 封禁管理', 'f2b')],
