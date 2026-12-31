@@ -630,9 +630,9 @@ console.log(JSON.stringify(out));
 
 
 class TgBotTest(unittest.TestCase):
-    def test_20_slots_menu_and_status(self):
+    def test_dynamic_slots_menu_and_status(self):
         src = open(os.path.join(ROOT, 'extras/tgbot/bot.py')).read()
-        self.assertIn('SLOT_COUNT = 20', src)
+        self.assertNotIn('SLOT_COUNT', src)
         self.assertNotIn('range(1, 11)', src)
         # exec with stubbed owner/token files
         real_open = open
@@ -647,7 +647,7 @@ class TgBotTest(unittest.TestCase):
         g = {'__name__': 'tgbot_test', 'open': fake_open}
         exec(compile(src, 'bot.py', 'exec'), g)
         with tempfile.TemporaryDirectory() as tmp:
-            ids = list(range(0, 40, 2))  # sparse 20
+            ids = [3, 7, 17, 27, 30, 41, 55]  # sparse, count != 20
             slotmap = os.path.join(tmp, 'slot-map.json')
             json.dump({'slots': [{'slot': i, 'country': 'JP'} for i in ids]},
                       open(slotmap, 'w'))
@@ -660,9 +660,40 @@ class TgBotTest(unittest.TestCase):
                 open(os.path.join(d, 'exit_cc.txt'), 'w').write('JP')
                 open(os.path.join(d, 'score.txt'), 'w').write('100')
             self.assertEqual(g['slot_ids'](), ids)
-            self.assertEqual(len(g['node_status']().splitlines()), 21)
+            self.assertEqual(len(g['node_status']().splitlines()), len(ids) + 1)
+            self.assertIn('%d 槽' % len(ids), g['node_status']())
             g['svc_active'] = lambda name: True
-            self.assertEqual(len(g['slots_menu']()), 21)  # 20 + back
+            self.assertEqual(len(g['slots_menu']()), len(ids) + 1)  # slots + back
+            # traffic: stale eth0/lo rows hidden, one main NIC, slot shows cc
+            import sqlite3 as _sq, time as _t
+            db = os.path.join(tmp, 'data.db'); g['DB_F'] = db
+            g['db_init']()
+            c = _sq.connect(db); today = _t.strftime('%F')
+            for dev, rx, tx in [('eth0', 9_000_000, 9_000_000), ('lo', 8_000_000, 8_000_000),
+                                ('enp0s2', 5_000_000, 2_000_000), ('vpnm17', 3_000_000, 1_500_000)]:
+                c.execute('INSERT INTO traffic_daily VALUES (?,?,?,?)', (today, dev, rx, tx))
+            c.commit(); c.close()
+            g['net_counters'] = lambda: {'enp0s2': (0, 0), 'vpnm17': (0, 0)}
+            g['main_dev'] = lambda devs=None: 'enp0s2'
+            lines = g['today_traffic_lines']()
+            self.assertEqual(len(lines), 2, lines)
+            self.assertTrue(any('主网卡(enp0s2)' in x for x in lines), lines)
+            self.assertTrue(any('槽17·JP' in x for x in lines), lines)
+            # alert toggles: state_set/state_get/menu/file all agree
+            g['STATE_F'] = os.path.join(tmp, 'state.json')
+            g['STATE'].clear()
+            g['state_set']('important', False)
+            self.assertFalse(g['state_get']('important', True))
+            self.assertFalse(json.load(open(g['STATE_F']))['important'])
+            menu = str(g['alerts_menu']())
+            self.assertIn('重要: 关', menu)
+            # sampling save must not clobber toggle (single state object)
+            st = g['load_state'](); st['dev_last'] = {}; g['save_state'](st)
+            self.assertFalse(json.load(open(g['STATE_F']))['important'])
+            # admin/alerts menus two-column compact
+            self.assertTrue(all(len(r) == 2 for r in g['m_admin']()))
+            self.assertEqual(len(g['m_admin']()), 6)
+            self.assertTrue(all(len(r) <= 2 for r in g['alerts_menu']()))
 
 
 class RepoHygieneTest(unittest.TestCase):
