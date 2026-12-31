@@ -1,6 +1,6 @@
 # 复制为 wrangler.toml 后 `wrangler deploy`
-# custom 分支必须配置下面的变量/Secret 才能用(登录/订阅/API/s-ui 反代);
-# 上游 main 分支无需任何变量。完整部署顺序见 ../CUSTOM.md。
+# custom 分支必须配置下面的变量/Secret 才能用(登录/唯一订阅/API/s-ui 反代)。
+# 完整部署顺序见 ../CUSTOM.md。
 name = "vpngate-clean-mihomo"
 main = "worker.js"
 compatibility_date = "2026-07-08"
@@ -20,15 +20,12 @@ compatibility_date = "2026-07-08"
 #   wrangler secret put UPSTREAM_ORIGIN
 # 可选:s-ui 子域名,根路径 307 跳到私有面板路径;不设则禁用跳转
 SUI_HOST = "sui.example.com"  # optional: omit to disable the sui hostname redirect
-# PUBLIC_ORIGIN 已废弃:Worker 不读取它,设置无效,不要配
 
 # 敏感值一律用 Secret,不要写进 wrangler.toml:
 #   wrangler secret put AUTH_USER          # 节点浏览器登录用户名
 #   wrangler secret put AUTH_PASS          # 节点浏览器登录密码
-#   wrangler secret put SUB_TOKEN          # clean-sub 订阅 token
-#   wrangler secret put BEMBY_SUB_TOKEN    # bemby-sub 订阅 token
+#   wrangler secret put SUB_TOKEN          # 唯一订阅 /clean-sub 的 token
 #   wrangler secret put API_TOKEN          # 机器 token(/api/servers、/api/scam)
 #   wrangler secret put SUI_PATH           # s-ui 私有面板路径(含前导 /)
-#   wrangler secret put CLEAN_SUB_PREFIX   # clean 订阅文件私有前缀(无扩展名)
-#   wrangler secret put BEMBY_SUB_PREFIX   # bemby 订阅文件私有前缀(无扩展名)
+#   wrangler secret put CLEAN_SUB_PREFIX   # 订阅文件私有前缀(无扩展名)
 #   wrangler secret put UPSTREAM_ORIGIN    # 源站 origin(保密,勿入仓)

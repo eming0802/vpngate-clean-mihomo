@@ -1,10 +1,24 @@
 #!/bin/bash
-# Install fwmark policy routing for all 31 host slots.
+# Install fwmark policy routing for the 20 slots listed in slots.json
+# (slot ids may be sparse after migration; mark=354+slot, table=100+slot).
 # Every table permanently carries an unreachable default (metric 1000);
-# the tunnel route (metric 10) wins while up. When the tunnel is down,
-# marked traffic fails closed instead of leaking via the main route.
+# the tunnel route (metric 10) wins while up.  Tunnel down = fail closed.
 set -u
-for i in $(seq 0 30); do
+SLOTS_JSON="${SLOTS_JSON:-/opt/vpngate-clean/slots.json}"
+IDS=$(python3 -c '
+import json, sys
+try:
+    slots = json.load(open(sys.argv[1])).get("slots") or []
+    ids = [s["slot"] for s in slots if isinstance(s.get("slot"), int)]
+except Exception:
+    ids = []
+print(" ".join(str(i) for i in ids) if len(ids) == 20 else "")
+' "$SLOTS_JSON")
+if [ -z "$IDS" ]; then
+  echo "setup-rules: slots.json missing or not exactly 20 slots, using 0-19" >&2
+  IDS=$(seq 0 19)
+fi
+for i in $IDS; do
   MARK=$((354 + i)); TABLE=$((100 + i))
   ip route replace unreachable default metric 1000 table "$TABLE" 2>/dev/null
   ip rule del fwmark "$MARK" lookup "$TABLE" 2>/dev/null

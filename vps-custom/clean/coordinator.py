@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""Host coordinator: official-style release/rebind for host systemd slots.
+"""Host coordinator for the 20 multi-region slots.
 
-Mapping from the official systemd/tun design to this container deployment:
-- Official candidate refresh is 15 min and a vanished bound country gets a
-  2-round grace.  Containers refresh every 10 min, so grace is 2 valid
-  Worker observations AND at least 1800s, preserving the official duration.
-- Official watchdog is about 2 min; containers check every 75s and require
-  2 failures.  Whole-pool strict-pick failure writes release.json.
-- Official switch cooldown is 600s; the same value gates repeated picks and
-  slot rebinds.  A released country is cooled down for 1800s.
-- Japan + Korea main slots are never released.  Only the 8 multi-region slots rebind.
-- Diversity first: replacement prefers an unoccupied non-JP country (even
-  with only 1-2 clean candidates), then an occupied non-KR country, and KR
-  only as last resort.  KR keeps at least 4 slots but does not expand while
-  another country is usable.  Offset staggering and global candidate/egress
-  exclusion still apply.
+Fixed policy (same for every deployment):
+- Exactly 20 slots, all multi-region, no main slot; Japan is an
+  ordinary country.  One country holds at most 9 slots; replacement
+  prefers an unused country (diversity first), then the least-filled
+  occupied country under the cap.
+- Strict 100 only: candidates, picks, health and the subscription all
+  require clean == 100 with proxy=false and hosting=false, measured
+  egress country == bound country.  Missing/abnormal scores fail
+  closed; there is no lower-score fallback tier.
+- Release/rebind: a vanished bound country gets a 2-observation and
+  1800s grace; whole-pool strict-pick failure writes release.json;
+  switch cooldown 600s, released-country cooldown 1800s.
+- Fraud score: all 20 slots are checked via /api/scam; two
+  consecutive rounds >= 25 re-pick in the bound country.
+- s-ui: exactly the 20 slot outbounds are registered (matched by WS
+  path, extras deleted, title order synced, options written as BLOB).
 """
 import base64
 import csv
@@ -43,7 +45,8 @@ def _load_env_file(path='/etc/vpngate-clean/env'):
         pass
 _load_env_file()
 
-BASE = '/opt/vpngate-clean'
+BASE = os.environ.get('VPNGATE_CLEAN_BASE', '/opt/vpngate-clean')
+HOST_SLOTS = os.environ.get('VPNGATE_HOST_SLOTS', '/opt/vpngate-host/slots')
 SLOT_MAP = os.path.join(BASE, 'slot-map.json')
 SLOTS_JSON = os.path.join(BASE, 'slots.json')
 STATE_FILE = os.path.join(BASE, 'coordinator-state.json')
@@ -54,7 +57,9 @@ SCAM_URL = os.environ.get('WORKER_SCAM_URL', 'https://example.com/api/scam')
 SCAM_MAX = 25            # official VPNGATE_SCAM_MAX threshold
 SCAM_CACHE_TTL = 3600    # same egress IP rechecked at most hourly
 SCAM_CONFIRM = 2         # consecutive dirty rounds before re-pick
-SUI_DB = '/usr/local/s-ui/db/s-ui.db'
+SUI_DB = os.environ.get('SUI_DB', '/usr/local/s-ui/db/s-ui.db')
+SLOT_COUNT = 20
+MAX_PER_COUNTRY = 9
 MIN_SPEED = 3_000_000
 GRACE_SECONDS = 1800
 GRACE_OBSERVATIONS = 2
@@ -101,7 +106,7 @@ def log(msg):
 
 def atomic_json(path, obj):
     tmp = path + '.tmp'
-    with open(tmp, 'w') as f:
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
         json.dump(obj, f, ensure_ascii=False, indent=2)
         f.write('\n')
     os.replace(tmp, path)
@@ -130,7 +135,7 @@ def flag_name(cc):
 def measured_cc(a):
     """Real egress country of a slot, falling back to its binding."""
     try:
-        cc = open(os.path.join(slot_dir(a['container']), 'exit_cc.txt')).read().strip().upper()
+        cc = open(os.path.join(slot_dir(a), 'exit_cc.txt')).read().strip().upper()
         if len(cc) == 2 and cc.isalpha():
             return cc
     except Exception:
@@ -139,28 +144,21 @@ def measured_cc(a):
 
 
 def sui_entries(slotmap):
-    """(slot index, title) pairs in persistent display order.
-
-    Titles use the measured egress country (flag pinned to it), never
-    the bound country, so names cannot drift from the real exit.
-    """
-    alloc = [slotmap['main'], slotmap['main_kr']] + slotmap['slots']
+    """(position, title) pairs in display order: grouped by measured
+    egress country (largest group first), numbered within a country.
+    Position indexes slotmap['slots'] / slots.json['slots'] alike."""
+    alloc = slotmap['slots']
     ccs = [measured_cc(a) for a in alloc]
     counts = collections.Counter(ccs)
+    order = sorted(range(len(alloc)),
+                   key=lambda i: (-counts[ccs[i]], ccs[i], alloc[i].get('slot', i)))
     seen = collections.Counter()
     entries = []
-    order = sorted(range(len(alloc)),
-                   key=lambda i: (i if i < 2 else 2 if ccs[i] == 'KR' else 3, i))
     for i in order:
         cc = ccs[i]
         seen[cc] += 1
         flag, zh = flag_name(cc)
-        if i < 2:
-            suffix = ''  # main slots carry no number
-        elif cc == 'KR':
-            suffix = str(seen[cc] - 1)  # KR multi numbered after KR main
-        else:
-            suffix = str(seen[cc]) if counts[cc] > 1 else ''
+        suffix = str(seen[cc]) if counts[cc] > 1 else ''
         entries.append((i, f'{flag}{zh}家宽{suffix}'))
     return entries
 
@@ -169,55 +167,135 @@ def sui_titles(slotmap):
     return [title for _, title in sui_entries(slotmap)]
 
 
-def sync_sui_titles(slotmap, restart=True):
-    """Order s-ui outbounds by id: JP main, KR main, KR multi, others.
+def _outbound_path(options):
+    try:
+        if isinstance(options, (bytes, bytearray)):
+            options = options.decode('utf-8', 'ignore')
+        return (json.loads(options).get('transport') or {}).get('path')
+    except Exception:
+        return None
 
-    Whole options move with their title, matched by WS path, so a title
-    always stays attached to its own slot entrance (path/uuid).
-    """
+
+def _options_for_slot(template, cred, server):
+    """Options JSON for one slot: clone a template outbound when one
+    exists (preserving panel-specific fields), else build the standard
+    VLESS+WS shape.  uuid/path/server/host always come from the slot."""
+    opts = None
+    if template:
+        try:
+            if isinstance(template, (bytes, bytearray)):
+                template = template.decode('utf-8', 'ignore')
+            opts = json.loads(template)
+        except Exception:
+            opts = None
+    if not isinstance(opts, dict):
+        opts = {'server': server, 'server_port': 443, 'uuid': cred['uuid'],
+                'tls': {'enabled': True, 'server_name': server,
+                        'utls': {'enabled': True, 'fingerprint': 'chrome'}},
+                'transport': {'type': 'ws', 'path': cred['path'],
+                              'headers': {'Host': server}}}
+        return json.dumps(opts, ensure_ascii=False)
+    opts['server'] = server
+    opts['server_port'] = 443
+    opts['uuid'] = cred['uuid']
+    tls = opts.get('tls') if isinstance(opts.get('tls'), dict) else {}
+    tls['enabled'] = True
+    tls['server_name'] = server
+    opts['tls'] = tls
+    transport = opts.get('transport') if isinstance(opts.get('transport'), dict) else {}
+    transport['type'] = 'ws'
+    transport['path'] = cred['path']
+    headers = transport.get('headers') if isinstance(transport.get('headers'), dict) else {}
+    headers['Host'] = server
+    transport['headers'] = headers
+    opts['transport'] = transport
+    return json.dumps(opts, ensure_ascii=False)
+
+
+def sync_sui_titles(slotmap, restart=True):
+    """Register exactly the 20 slot outbounds in s-ui.
+
+    Matched by WS path: missing slots are inserted, extra/duplicate
+    outbounds deleted, then titles and options are rewritten in display
+    order over the surviving row ids.  options is written as BLOB.
+    Returns True when the database changed (and s-ui restarted ok)."""
     entries = sui_entries(slotmap)
-    slots = load_json(SLOTS_JSON, {}).get('slots') or []
-    if len(slots) != len(entries):
-        log('s-ui title sync skipped: slots.json length mismatch')
+    creds = load_json(SLOTS_JSON, {}).get('slots') or []
+    if len(creds) != SLOT_COUNT or len(entries) != SLOT_COUNT:
+        log('s-ui sync skipped: expected %d slots' % SLOT_COUNT)
         return False
-    desired = [(slots[i].get('path'), title) for i, title in entries]
+    cred_by_slot = {c.get('slot'): c for c in creds}
+    desired = []
+    for pos, title in entries:
+        alloc = slotmap['slots'][pos]
+        cred = cred_by_slot.get(alloc.get('slot'))
+        if cred is None or not cred.get('path') or not cred.get('uuid'):
+            log('s-ui sync skipped: credential missing for slot %s' % alloc.get('slot'))
+            return False
+        server = cred.get('server') or os.environ.get('SUB_SERVER', 'argo.example.com')
+        desired.append((cred['path'], title, cred, server))
+    if len({d[0] for d in desired}) != SLOT_COUNT:
+        log('s-ui sync skipped: duplicate WS paths')
+        return False
     con = sqlite3.connect(SUI_DB, timeout=15)
     try:
         rows = con.execute('select id,tag,options from outbounds order by id').fetchall()
-        if len(rows) < len(desired):
-            log(f's-ui title sync skipped: {len(rows)}/{len(desired)} outbounds')
-            return False
-        rows = rows[:len(desired)]  # extra outbounds (e.g. Altare) stay untouched at tail
         by_path = {}
+        extra_ids = []
         for oid, tag, options in rows:
-            try:
-                path = (json.loads(options).get('transport') or {}).get('path')
-            except Exception:
-                path = None
-            if path:
-                by_path[path] = options
-        if any(path not in by_path for path, _ in desired):
-            log('s-ui title sync skipped: unmatched outbound path')
-            return False
-        changed = []
-        for (oid, tag, options), (path, title) in zip(rows, desired):
-            want_options = by_path[path]
-            if tag != title or options != want_options:
-                changed.append((title, want_options, oid))
-        if not changed:
-            return False
-        # outbounds.tag is UNIQUE; move via temporary tags first.
-        con.executemany('update outbounds set tag=? where id=?',
-                        [(f'__official_release_tmp_{oid}', oid) for _, _, oid in changed])
-        con.executemany('update outbounds set tag=?,options=? where id=?', changed)
+            path = _outbound_path(options)
+            if path in {d[0] for d in desired} and path not in by_path:
+                by_path[path] = (oid, options)
+            else:
+                extra_ids.append(oid)
+        template = next((options for _, options in by_path.values()), None)
+        changed = bool(extra_ids)
+        for oid in extra_ids:
+            con.execute('delete from outbounds where id=?', (oid,))
+        for path, title, cred, server in desired:
+            if path not in by_path:
+                opts = _options_for_slot(template, cred, server)
+                cur = con.execute(
+                    'insert into outbounds(tag,options) values(?,?)',
+                    (f'__vpngate_tmp_new_{cred.get("slot")}', sqlite3.Binary(opts.encode())))
+                by_path[path] = (cur.lastrowid, opts)
+                changed = True
+        ids = sorted(oid for oid, _ in by_path.values())
+        assert len(ids) == SLOT_COUNT
+        want = []
+        for (path, title, cred, server), oid in zip(desired, ids):
+            opts = _options_for_slot(by_path[path][1], cred, server)
+            want.append((title, opts, oid))
+        current = {oid: (tag, options) for oid, tag, options in
+                   con.execute('select id,tag,options from outbounds').fetchall()}
+        updates = []
+        for title, opts, oid in want:
+            tag, options = current[oid]
+            cur_opts = options.decode('utf-8', 'ignore') if isinstance(
+                options, (bytes, bytearray)) else options
+            if tag != title or cur_opts != opts or not isinstance(options, (bytes, bytearray)):
+                updates.append((title, opts, oid))
+        if updates:
+            changed = True
+            # outbounds.tag is UNIQUE; move via temporary tags first.
+            con.executemany('update outbounds set tag=? where id=?',
+                            [(f'__vpngate_tmp_{oid}', oid) for _, _, oid in updates])
+            con.executemany('update outbounds set tag=?,options=? where id=?',
+                            [(t, sqlite3.Binary(o.encode()), oid) for t, o, oid in updates])
         con.commit()
+    except Exception as e:
+        con.rollback()
+        log(f's-ui sync failed: {type(e).__name__}: {e}')
+        return False
     finally:
         con.close()
-    log(f's-ui outbound order updated: {len(changed)} rows')
+    if not changed:
+        return False
+    log('s-ui outbounds synced: exactly %d registered' % SLOT_COUNT)
     if restart:
         r = subprocess.run(['systemctl', 'restart', 's-ui'], capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
-            log('s-ui restart after title sync failed')
+            log('s-ui restart after sync failed')
             return False
         for _ in range(20):
             r = subprocess.run(['systemctl', 'is-active', 's-ui'], capture_output=True, text=True)
@@ -225,6 +303,7 @@ def sync_sui_titles(slotmap, restart=True):
                 break
             time.sleep(1)
     return True
+
 
 def run_gen_sub():
     try:
@@ -239,10 +318,10 @@ def run_gen_sub():
     return True
 
 
-def container_state(container):
+def slot_state(slot):
     files = ['pool-state.json', 'release.json', 'health-state.json',
              'egress.txt', 'exit_cc.txt', 'score.txt', 'candidates.tsv']
-    d = slot_dir(container)
+    d = slot_dir(slot)
     state = {}
     for f in files:
         try:
@@ -273,6 +352,20 @@ def ovpn_tcp(cfg):
     return True
 
 
+def _strict_row(cc, ip, clean, proxy, hosting, speed):
+    """Strict-100 eligibility, identical in every stage.  Types are
+    checked: a missing/abnormal score or unknown proxy/hosting fails."""
+    if not cc or len(cc) != 2 or not cc.isalpha() or not ip:
+        return False
+    if isinstance(clean, bool) or not isinstance(clean, (int, float)):
+        return False
+    if clean != 100 or proxy is not False or hosting is not False:
+        return False
+    if isinstance(speed, bool) or not isinstance(speed, (int, float)):
+        return False
+    return speed >= MIN_SPEED
+
+
 def fetch_pool():
     token = open(TOKEN_FILE).read().strip()
     req = urllib.request.Request(WORKER_URL, headers={
@@ -283,41 +376,41 @@ def fetch_pool():
         data = json.loads(resp.read().decode('utf-8', 'ignore'))
     pool = collections.defaultdict(list)
     seen = set()
-    for s in data.get('servers') or []:
-        cc = (s.get('countryShort') or '').upper()
-        q = s.get('quality') or {}
-        ip = s.get('ip') or ''
-        if not cc or not ip or ip in seen:
+    for srv in data.get('servers') or []:
+        cc = (srv.get('countryShort') or '').upper()
+        q = srv.get('quality') if isinstance(srv.get('quality'), dict) else {}
+        ip = srv.get('ip') or ''
+        if ip in seen:
             continue
-        clean = q.get('clean') or 0
-        speed = s.get('speed') or 0
-        if clean < 50 or q.get('hosting') or speed < MIN_SPEED:
-            continue
-        if q.get('proxy') and clean < 55:
+        if not _strict_row(cc, ip, q.get('clean'), q.get('proxy'),
+                           q.get('hosting'), srv.get('speed')):
             continue
         try:
-            cfg = base64.b64decode(''.join((s.get('configDataBase64') or '').split())).decode('utf-8', 'ignore')
+            cfg = base64.b64decode(''.join((srv.get('configDataBase64') or '').split())).decode('utf-8', 'ignore')
         except Exception:
             continue
         if '<ca>' not in cfg or not ovpn_tcp(cfg):
             continue
         seen.add(ip)
-        ping = s.get('ping') or 99999
+        ping = srv.get('ping') or 99999
         pool[cc].append({
-            'ip': ip, 'cc': cc, 'clean': clean, 'risk': q.get('risk') or 0,
-            'score': s.get('score') or 0, 'ping': ping if ping > 0 else 99999,
-            'speed': speed, 'proxy': bool(q.get('proxy')),
-            'isp': q.get('isp') or '', 'uptime': s.get('uptime') or 0,
+            'ip': ip, 'cc': cc, 'clean': 100, 'risk': 0,
+            'score': srv.get('score') or 0, 'ping': ping if ping > 0 else 99999,
+            'speed': srv.get('speed'), 'proxy': False, 'hosting': False,
+            'isp': q.get('isp') or '', 'uptime': srv.get('uptime') or 0,
         })
     for cc in pool:
-        pool[cc].sort(key=lambda r: (0 if r['clean'] >= 100 and not r['proxy'] else 1, -min((r['uptime'] or 0) / 86400000.0, 90), -r['clean'], r['ping'], -r['speed']))
+        pool[cc].sort(key=lambda r: (-min((r['uptime'] or 0) / 86400000.0, 90), r['ping'], -r['speed']))
     return dict(pool)
 
 
 def _assess_clean(r):
-    proxy = r.get('proxy') is True
-    hosting = r.get('hosting') is True
-    mobile = r.get('mobile') is True
+    if not isinstance(r.get('proxy'), bool) or not isinstance(r.get('hosting'), bool) \
+            or not isinstance(r.get('mobile'), bool):
+        return None, None, None
+    proxy = r['proxy']
+    hosting = r['hosting']
+    mobile = r['mobile']
     kind = str(r.get('type') or '').lower()
     org = ' '.join(str(r.get(k) or '') for k in ('isp', 'org', 'as', 'asname', 'type'))
     risk = 0
@@ -339,8 +432,9 @@ def _assess_clean(r):
 def fetch_pool_official():
     """Fallback when the Worker cannot fetch VPNGate: official CSV + ip-api.
 
-    The upstream CSV is ~1.3MB and can be very slow; allow 180s.  Purity is
-    assessed with the same ip-api formula as the Worker (without Scamalytics).
+    Same strict-100 eligibility as the Worker pool; rows without a
+    usable ip-api record, or whose ip-api country differs from the CSV
+    country, are dropped (fail-closed).
     """
     r = subprocess.run(
         ['curl', '-sS', '--http1.1', '-m', '180', '-A',
@@ -393,16 +487,16 @@ def fetch_pool_official():
         if row['ip'] in seen:
             continue
         q = quality.get(row['ip'])
-        if not q:
+        if not q or (q.get('countryCode') or '').upper() != row['cc']:
             continue
         clean, proxy, hosting = _assess_clean(q)
-        if clean < 50 or hosting or (proxy and clean < 55):
+        if not _strict_row(row['cc'], row['ip'], clean, proxy, hosting, row['speed']):
             continue
         seen.add(row['ip'])
-        row.update({'clean': clean, 'risk': 100 - clean, 'proxy': proxy, 'isp': q.get('isp') or '', 'uptime': 0})
+        row.update({'clean': 100, 'risk': 0, 'proxy': False, 'hosting': False, 'isp': q.get('isp') or '', 'uptime': 0})
         pool[row['cc']].append(row)
     for cc in pool:
-        pool[cc].sort(key=lambda x: (-x['clean'], -x['score'], x['ping'], -x['speed']))
+        pool[cc].sort(key=lambda x: (-x['score'], x['ping'], -x['speed']))
     if not pool:
         raise RuntimeError('official fallback pool empty')
     log('worker pool unavailable; official fallback countries=%s' %
@@ -419,73 +513,55 @@ def fetch_pool_with_fallback():
         return fetch_pool_official()
 
 
-def choose_replacement(pool, occupied, cooldown_until, now, exclude_ips,
-                       same_country_counts=None, allow_jp=False,
-                       depth_first=False, allow_fallback=False):
-    """Return (cc, offset, duplicate) or None.  Pure function for tests."""
-    same_country_counts = same_country_counts or {}
+def choose_replacement(pool, counts, cooldown_until, now, exclude_ips):
+    """Return (cc, offset) or None.  Pure function for tests.
+
+    Diversity first: an unused country beats any occupied one; among
+    occupied countries the least-filled wins.  A country at the
+    MAX_PER_COUNTRY cap is never chosen.  Japan is ordinary.  Only
+    strict-100 rows count, rechecked here as defence in depth."""
+    counts = counts or {}
     usable = {}
     for cc, rows in pool.items():
-        if (cc == 'JP' and not allow_jp) or cooldown_until.get(cc, 0) > now:
+        if cooldown_until.get(cc, 0) > now:
             continue
-        avail = [r for r in rows if r['ip'] not in exclude_ips and (allow_fallback or not r.get('proxy'))]
+        if counts.get(cc, 0) >= MAX_PER_COUNTRY:
+            continue
+        avail = [r for r in rows
+                 if r['ip'] not in exclude_ips
+                 and _strict_row(cc, r.get('ip'), r.get('clean'),
+                                 r.get('proxy'), r.get('hosting'),
+                                 r.get('speed'))]
         if avail:
             usable[cc] = (rows, avail)
+    if not usable:
+        return None
 
     def country_key(cc):
         rows, avail = usable[cc]
-        hundred = sum(1 for r in avail if r['clean'] >= 100)
-        avg_clean = sum(r['clean'] for r in avail) / len(avail)
-        if depth_first:
-            return (-hundred, -len(avail), -avg_clean, avail[0]['ping'], cc)
-        return (-len(avail), -hundred, -avg_clean, avail[0]['ping'], cc)
+        return (0 if counts.get(cc, 0) == 0 else 1,
+                counts.get(cc, 0),
+                -len(avail),
+                avail[0]['ping'],
+                cc)
 
-    if depth_first:
-        # Bemby slots: quantity/stability first, deepest clean pool wins,
-        # no diversity tiers and JP is an ordinary country.
-        tiers = [list(usable)]
-    else:
-        # Diversity tiers: unused country > occupied non-KR > KR last resort.
-        tiers = [
-            [cc for cc in usable if cc not in occupied],
-            [cc for cc in usable if cc in occupied and cc != 'KR'],
-            [cc for cc in usable if cc == 'KR'],
-        ]
-    duplicate = False
-    choices = []
-    for i, tier in enumerate(tiers):
-        if tier:
-            duplicate = depth_first or i > 0
-            choices = sorted(tier, key=country_key)
-            break
-    if not choices:
-        return None
-    cc = choices[0]
+    cc = sorted(usable, key=country_key)[0]
     rows, avail = usable[cc]
-    # Stagger same-country slots, then find the first non-excluded candidate.
-    start = (same_country_counts.get(cc, 0) % len(rows)) if duplicate else 0
-    offset = 0
-    for n in range(len(rows)):
-        idx = (start + n) % len(rows)
-        if rows[idx]['ip'] not in exclude_ips:
-            offset = idx
-            break
-    return cc, offset, duplicate
+    # Stagger same-country slots through the eligible ranked pool;
+    # offset is the index into the full ranked rows (candidate pool).
+    start = counts.get(cc, 0) % len(avail)
+    chosen = avail[start]
+    return cc, rows.index(chosen)
 
 
-def slot_idx(container):
-    if container == 'vpngate-clean':
-        return 0
-    m = re.fullmatch(r'vpngate-clean(\d+)', container or '')
-    return int(m.group(1)) - 1 if m else -1
+def slot_dir(slot):
+    """Slot working directory; slot ids may be sparse after migration."""
+    idx = slot.get('slot') if isinstance(slot, dict) else slot
+    return os.path.join(HOST_SLOTS, str(idx))
 
 
-def slot_dir(container):
-    return '/opt/vpngate-host/slots/%d' % slot_idx(container)
-
-
-def build_dir(container):
-    return slot_dir(container)
+def build_dir(slot):
+    return slot_dir(slot)
 
 
 def set_env_value(path, key, value):
@@ -496,11 +572,12 @@ def set_env_value(path, key, value):
     out, done = [], False
     for ln in lines:
         if ln.startswith(key + '='):
-            out.append(f'{key}={value}')
-            done = True
+            if value is not None:
+                out.append(f'{key}={value}')
+                done = True
         else:
             out.append(ln)
-    if not done:
+    if not done and value is not None:
         out.append(f'{key}={value}')
     tmp = path + '.tmp'
     with open(tmp, 'w') as f:
@@ -509,20 +586,32 @@ def set_env_value(path, key, value):
     os.replace(tmp, path)
 
 
-def docker_exec(container, args, timeout=120):
-    d = slot_dir(container)
-    env = dict(os.environ, VPNGATE_DIR=d)
+def slot_exec(slot, args, timeout=120):
+    d = slot_dir(slot)
+    env = dict(os.environ, VPNGATE_DIR=d, SLOT_INDEX=str(slot.get('slot')))
     return subprocess.run(args, cwd=d, env=env,
                           capture_output=True, text=True, timeout=timeout)
 
 
+
 def apply_binding(slot, cc, offset, exclude_ips):
-    container = slot['container']
-    bdir = build_dir(container)
-    for path in [os.path.join(bdir, 'vpngate.env')]:
-        set_env_value(path, 'VPNGATE_CC', cc)
-        set_env_value(path, 'SLOT_OFFSET', str(offset))
-    # Shared data mount carries the exclusion list into the container.
+    bdir = build_dir(slot)
+    env_path = os.path.join(bdir, 'vpngate.env')
+    set_env_value(env_path, 'VPNGATE_CC', cc)
+    set_env_value(env_path, 'SLOT_OFFSET', str(offset))
+    # Drop any legacy fallback-tier switch: strict 100 has no fallback.
+    try:
+        lines = open(env_path).read().splitlines()
+        kept = [ln for ln in lines
+                if not ln.split('=', 1)[0].strip().endswith('_FALLBACK')]
+        if kept != lines:
+            tmp = env_path + '.tmp'
+            with open(tmp, 'w') as f:
+                f.write('\n'.join(kept) + '\n')
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, env_path)
+    except OSError:
+        pass
     data_dir = os.path.join(bdir, 'data')
     os.makedirs(data_dir, exist_ok=True)
     atomic_text(os.path.join(data_dir, 'exclude-ips.txt'),
@@ -539,40 +628,37 @@ def apply_binding(slot, cc, offset, exclude_ips):
 
 
 def refresh_and_pick(slot):
-    container = slot['container']
-    r = docker_exec(container, ['python3', 'bestip_refresh.py'], timeout=420)
+    r = slot_exec(slot, ['python3', 'bestip_refresh.py'], timeout=420)
     if r.returncode != 0:
         return False, 'refresh_failed'
-    st = container_state(container)
+    st = slot_state(slot)
     pool = st.get('pool-state.json') or {}
     if pool.get('valid_observation') and (pool.get('clean_count') or 0) == 0:
         return False, 'clean_pool_empty_on_refresh'
-    d = slot_dir(container)
+    d = slot_dir(slot)
     r = subprocess.run(['bash', 'pick_strict.sh'], cwd=d,
-                       env=dict(os.environ, VPNGATE_DIR=d, VPNGATE_COORDINATOR_PICK='1'),
+                       env=dict(os.environ, VPNGATE_DIR=d,
+                                SLOT_INDEX=str(slot.get('slot')),
+                                VPNGATE_COORDINATOR_PICK='1'),
                        capture_output=True, text=True, timeout=1200)
     return r.returncode == 0, ('picked' if r.returncode == 0 else 'whole_pool_failed')
 
 
-def set_score_from_egress(container, egress):
-    """Official-CSV candidates carry clean=0 in candidates.tsv; recompute."""
-    try:
-        cur = docker_exec(container, ['cat', 'score.txt'], timeout=15).stdout.strip()
-        if cur and int(float(cur)) > 0:
-            return
-        url = ('http://ip-api.com/json/' + egress +
-               '?fields=status,isp,org,as,asname,type,mobile,proxy,hosting')
-        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            rec = json.loads(resp.read().decode('utf-8', 'ignore'))
-        if rec.get('status') != 'success':
-            return
-        clean, _, _ = _assess_clean(rec)
-        docker_exec(container, ['sh', '-c', "printf '%s\\n' '%d' > score.txt" % clean], timeout=15)
-    except Exception:
-        pass
-
-
+def verify_picked(slot, cc, other_egresses):
+    """Post-pick acceptance, same strict口径: measured exit country is
+    the bound country, score.txt is exactly 100 (written only by the
+    strict pick / health verification), egress is new and unique."""
+    cst = slot_state(slot)
+    egress = (cst.get('egress.txt') or '').strip()
+    if not re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}', egress or ''):
+        return False, ''
+    if (cst.get('exit_cc.txt') or '').strip().upper() != cc:
+        return False, egress
+    if (cst.get('score.txt') or '').strip() != '100':
+        return False, egress
+    if egress in other_egresses:
+        return False, egress
+    return True, egress
 
 
 def fetch_scam_score(ip):
@@ -593,24 +679,20 @@ def fetch_scam_score(ip):
         return None
 
 
-def check_self_scam(slotmap, state, egress_by_container, now):
-    """Official fraud-score acceptance for self-use (phone) slots only.
+def check_scam(slotmap, state, egress_by_slot, now):
+    """Fraud-score acceptance for all 20 slots.
 
-    JP/KR main slots + 8 multi-region slots; Bemby slots are not checked.
-    Egress score >= SCAM_MAX for SCAM_CONFIRM consecutive rounds triggers
-    a strict re-pick in the bound country, honouring the 600s switch
-    cooldown and rebind.lock. Unknown/failed lookups never count dirty.
-    Returns True when a re-pick was attempted (one slot per round).
-    """
-    import urllib.parse  # noqa: F401  (used by fetch_scam_score)
+    Egress score >= SCAM_MAX for SCAM_CONFIRM consecutive rounds
+    triggers a strict re-pick in the bound country, honouring the 600s
+    switch cooldown and rebind.lock.  Unknown/failed lookups never
+    count dirty.  Returns True when a re-pick was attempted (one slot
+    per round)."""
     cache = state.setdefault('scam_cache', {})
     slots_state = state.setdefault('scam_slots', {})
-    self_alloc = [slotmap['main'], slotmap['main_kr']] + slotmap['slots']
-    for slot in self_alloc:
-        label = slot.get('slot', 0)
-        container = slot['container']
-        ip = (egress_by_container.get(container) or '').strip()
-        ss = slots_state.setdefault(container, {})
+    for slot in slotmap['slots']:
+        label = slot.get('slot')
+        ip = (egress_by_slot.get(label) or '').strip()
+        ss = slots_state.setdefault(str(label), {})
         if not re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}', ip or ''):
             continue
         if ss.get('ip') != ip:
@@ -636,24 +718,24 @@ def check_self_scam(slotmap, state, egress_by_container, now):
             f">= {SCAM_MAX} dirty #{ss['dirty_count']}")
         if ss['dirty_count'] < SCAM_CONFIRM:
             continue
-        lock_path = os.path.join(build_dir(container), 'data', 'rebind.lock')
+        lock_path = os.path.join(build_dir(slot), 'data', 'rebind.lock')
         if os.path.exists(lock_path):
             log(f"scam slot {label} re-pick deferred: rebind in progress")
             continue
         try:
-            last_pick = int(docker_exec(container, ['cat', 'last-pick-attempt.ts'],
-                                        timeout=15).stdout.strip() or 0)
+            last_pick = int(slot_exec(slot, ['cat', 'last-pick-attempt.ts'],
+                                      timeout=15).stdout.strip() or 0)
         except Exception:
             last_pick = 0
         if now - last_pick < SLOT_COOLDOWN:
             log(f"scam slot {label} re-pick held by {SLOT_COOLDOWN}s switch cooldown")
             continue
-        # Exclude every egress plus all IPs already known scam-dirty, and
-        # re-check the new egress immediately: a dirty replacement is not
-        # accepted, keep picking (bounded) instead of waiting out cooldown.
-        exclude = {x for c, x in egress_by_container.items() if x}
+        exclude = {x for x in egress_by_slot.values() if x}
         exclude |= {k for k, v in cache.items()
-                    if isinstance(v.get('score'), int) and v['score'] >= SCAM_MAX}
+                    if isinstance(v.get('score'), (int, float))
+                    and not isinstance(v.get('score'), bool)
+                    and v['score'] >= SCAM_MAX
+                    and now - int(v.get('ts') or 0) < SCAM_CACHE_TTL}
         ok, why, egress, new_score = False, 'not_attempted', '', None
         for attempt in range(1, 4):
             log(f"scam slot {label} {slot['country']} egress dirty (score={score}), "
@@ -672,13 +754,16 @@ def check_self_scam(slotmap, state, egress_by_container, now):
                     pass
             if not ok:
                 break
-            cst = container_state(container)
-            egress = (cst.get('egress.txt') or '').strip()
-            if egress:
-                set_score_from_egress(container, egress)
-                new_score = fetch_scam_score(egress)
-                cache[egress] = {'score': new_score, 'ts': int(time.time())}
-            log(f"scam slot {label} re-picked egress={egress or 'unknown'} scam={new_score}")
+            others = {x for k, x in egress_by_slot.items() if k != label and x}
+            verified, egress = verify_picked(slot, slot['country'], others)
+            if not verified:
+                if egress:
+                    exclude.add(egress)
+                ok, why = False, 'post_pick_verification_failed'
+                break
+            new_score = fetch_scam_score(egress)
+            cache[egress] = {'score': new_score, 'ts': int(time.time())}
+            log(f"scam slot {label} re-picked egress={egress} scam={new_score}")
             if new_score is None or new_score < SCAM_MAX:
                 break
             exclude.add(egress)
@@ -688,26 +773,62 @@ def check_self_scam(slotmap, state, egress_by_container, now):
         ss.pop('ip', None)
         if not ok:
             log(f"scam slot {label} re-pick failed: {why}")
+        for stale in [k for k, v in cache.items()
+                      if now - int(v.get('ts') or 0) > 86400]:
+            del cache[stale]
         atomic_json(STATE_FILE, state)
+        sync_sui_titles(slotmap)
+        run_gen_sub()
         return True
-    # Prune stale cache entries.
     for ip in [k for k, v in cache.items() if now - int(v.get('ts') or 0) > 86400]:
         del cache[ip]
     return False
 
 
-def diversity_rebalance(slotmap, state, cooldown, egress_by_container, states):
-    """Proactively move one tail KR slot to an unused country.
+def _rebind_slot(slotmap, state, slot, cc, offset, exclude, note):
+    """Apply a binding and strict-pick; returns (ok, why, egress)."""
+    lock_path = os.path.join(build_dir(slot), 'data', 'rebind.lock')
+    slot['country'] = cc
+    slot['offset'] = offset
+    slot['state'] = 'rebinding'
+    slot['note'] = note
+    atomic_json(SLOT_MAP, slotmap)
+    try:
+        os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+        open(lock_path, 'w').write(str(int(time.time())) + '\n')
+        apply_binding(slot, cc, offset, exclude)
+        ok, why = refresh_and_pick(slot)
+    except Exception as e:
+        ok, why = False, type(e).__name__
+    finally:
+        try:
+            os.remove(lock_path)
+        except OSError:
+            pass
+    if not ok:
+        return False, why, ''
+    others = exclude  # caller passes other egresses + first choices
+    verified, egress = verify_picked(slot, cc, set())
+    if not verified or egress in others:
+        return False, 'post_pick_verification_failed', ''
+    slot['state'] = 'bound'
+    atomic_json(SLOT_MAP, slotmap)
+    return True, 'verified', egress
 
-    Runs at most every 600s, only while KR holds more than 4 slots.
-    Strict verification; on failure the slot is rolled back to KR.
-    Returns True if a rebalance was attempted.
-    """
+
+def diversity_rebalance(slotmap, state, cooldown, egress_by_slot, states):
+    """Enforce the per-country cap and diversity, one slot per round.
+
+    Triggers when a country exceeds MAX_PER_COUNTRY, or when an unused
+    country has a usable strict pool while another country holds at
+    least 4 slots.  Runs at most every 600s; failure rolls the slot
+    back to its previous country with a strict re-pick."""
     now = int(time.time())
     if now - int(state.get('last_diversity_check_ts') or 0) < 600:
         return False
-    kr_slots = [s for s in slotmap['slots'] if s['country'] == 'KR']
-    if len(kr_slots) <= 4:
+    counts = collections.Counter(s['country'] for s in slotmap['slots'])
+    over = [cc for cc, n in counts.items() if n > MAX_PER_COUNTRY]
+    if not over and max(counts.values(), default=0) < 4:
         return False
     state['last_diversity_check_ts'] = now
     atomic_json(STATE_FILE, state)
@@ -716,113 +837,89 @@ def diversity_rebalance(slotmap, state, cooldown, egress_by_container, states):
     except Exception as e:
         log(f'diversity pool fetch failed: {type(e).__name__}')
         return False
-    occupied = {s['country'] for s in slotmap['slots']}
-    slot = sorted(kr_slots, key=lambda a: a['slot'])[-1]
-    exclude = {ip for c, ip in egress_by_container.items()
-               if c != slot['container'] and ip}
-    for other in slotmap['slots'] + (slotmap.get('bemby_slots') or []):
+    # Candidate source country: most over-full first.
+    source_cc = sorted(counts, key=lambda c: (-counts[c], c))[0]
+    if not over:
+        # Only rebalance for diversity if an unused country is usable.
+        unused = [cc for cc in pool if counts.get(cc, 0) == 0
+                  and cooldown.get(cc, 0) <= now and len(pool[cc]) >= 2]
+        if not unused:
+            return False
+    slot = sorted([s for s in slotmap['slots'] if s['country'] == source_cc],
+                  key=lambda a: a['slot'])[-1]
+    exclude = {ip for k, ip in egress_by_slot.items() if k != slot['slot'] and ip}
+    for other in slotmap['slots']:
         if other is slot:
             continue
-        cand = states[other['container']].get('candidate_ips') or []
+        cand = states[other['slot']].get('candidate_ips') or []
         if cand:
             exclude.add(cand[int(other.get('offset') or 0) % len(cand)])
-    usable = []
-    for cc, rows in pool.items():
-        if cc in ('JP', 'KR') or cc in occupied:
-            continue
-        if cooldown.get(cc, 0) > now:
-            continue
-        avail = [r for r in rows if r['ip'] not in exclude]
-        if avail:
-            hundred = sum(1 for r in avail if r['clean'] >= 100)
-            avg = sum(r['clean'] for r in avail) / len(avail)
-            usable.append(((-len(avail), -hundred, -avg, avail[0]['ping'], cc), cc, rows))
-    if not usable:
-        log('diversity check: no unused country candidate')
-        return False
-    usable.sort(key=lambda x: x[0])
-    old_offset = int(slot.get('offset') or 0)
-    for _, cc, rows in usable[:2]:
-        offset = next((i for i, r in enumerate(rows) if r['ip'] not in exclude), 0)
-        log(f"diversity rebind slot {slot['slot']}: KR->{cc} pool_depth={len(rows)}")
-        slot['country'] = cc
-        slot['offset'] = offset
-        slot['state'] = 'rebinding'
-        slot['note'] = 'diversity rebalance; previous KR'
-        atomic_json(SLOT_MAP, slotmap)
-        lock_path = os.path.join(build_dir(slot['container']), 'data', 'rebind.lock')
-        try:
-            os.makedirs(os.path.dirname(lock_path), exist_ok=True)
-            open(lock_path, 'w').write(str(int(time.time())) + '\n')
-            apply_binding(slot, cc, offset, exclude)
-            ok, why = refresh_and_pick(slot)
-        except Exception as e:
-            ok, why = False, type(e).__name__
-        finally:
-            try:
-                os.remove(lock_path)
-            except OSError:
-                pass
+    counts_without = collections.Counter(
+        s['country'] for s in slotmap['slots'] if s is not slot)
+    old_cc, old_offset = slot['country'], int(slot.get('offset') or 0)
+    tried = []
+    for _ in range(2):
+        choice = choose_replacement(pool, counts_without, cooldown,
+                                    int(time.time()), exclude)
+        if not choice:
+            break
+        cc, offset = choice
+        if cc == old_cc:
+            break
+        tried.append(cc)
+        log(f"diversity rebind slot {slot['slot']}: {old_cc}->{cc} "
+            f"pool_depth={len(pool.get(cc) or [])}")
+        ok, why, egress = _rebind_slot(
+            slotmap, state, slot, cc, offset, exclude,
+            f'diversity rebalance; previous {old_cc}')
         if ok:
-            cst = container_state(slot['container'])
-            egress = (cst.get('egress.txt') or '').strip()
-            exit_cc = (cst.get('exit_cc.txt') or '').strip()
-            if exit_cc == cc and egress and egress not in exclude:
-                set_score_from_egress(slot['container'], egress)
-                slot['state'] = 'bound'
-                ss = state['slots'].setdefault(str(slot['slot']), {})
-                ss['last_rebind_ts'] = int(time.time())
-                ss['missing_obs'] = 0
-                ss.pop('missing_since', None)
-                atomic_json(SLOT_MAP, slotmap)
-                atomic_json(STATE_FILE, state)
-                sync_sui_titles(slotmap)
-                run_gen_sub()
-                log(f"diversity slot {slot['slot']} rebound to {cc} verified")
-                return True
-            why = 'post_pick_verification_failed'
-        log(f"diversity slot {slot['slot']} rebind to {cc} failed: {why}; rolling back KR")
+            ss = state['slots'].setdefault(str(slot['slot']), {})
+            ss['last_rebind_ts'] = int(time.time())
+            ss['missing_obs'] = 0
+            ss.pop('missing_since', None)
+            atomic_json(STATE_FILE, state)
+            sync_sui_titles(slotmap)
+            run_gen_sub()
+            log(f"diversity slot {slot['slot']} rebound to {cc} verified")
+            return True
+        log(f"diversity slot {slot['slot']} rebind to {cc} failed: {why}")
         cooldown[cc] = int(time.time()) + COUNTRY_COOLDOWN
         atomic_json(STATE_FILE, state)
-        # Roll back to KR and re-pick strictly.
-        slot['country'] = 'KR'
-        slot['offset'] = old_offset
-        slot['state'] = 'rebinding'
-        slot['note'] = f'diversity {cc} failed, rolled back KR'
-        atomic_json(SLOT_MAP, slotmap)
-        try:
-            os.makedirs(os.path.dirname(lock_path), exist_ok=True)
-            open(lock_path, 'w').write(str(int(time.time())) + '\n')
-            apply_binding(slot, 'KR', old_offset, exclude)
-            ok, why = refresh_and_pick(slot)
-        except Exception as e:
-            ok, why = False, type(e).__name__
-        finally:
-            try:
-                os.remove(lock_path)
-            except OSError:
-                pass
-        if ok:
-            cst = container_state(slot['container'])
-            egress = (cst.get('egress.txt') or '').strip()
-            if (cst.get('exit_cc.txt') or '').strip() == 'KR' and egress and egress not in exclude:
-                set_score_from_egress(slot['container'], egress)
-                slot['state'] = 'bound'
-                atomic_json(SLOT_MAP, slotmap)
-                sync_sui_titles(slotmap)
-                run_gen_sub()
-                log(f"diversity slot {slot['slot']} KR rollback verified")
-                return True
-        slot['state'] = 'released_waiting'
-        ss = state['slots'].setdefault(str(slot['slot']), {})
-        ss['retry_release'] = True
-        ss['next_retry_ts'] = int(time.time()) + SLOT_COOLDOWN
-        atomic_json(SLOT_MAP, slotmap)
-        atomic_json(STATE_FILE, state)
+    if not tried:
+        return False
+    # Roll back to the previous country and re-pick strictly.
+    ok, why, egress = _rebind_slot(
+        slotmap, state, slot, old_cc, old_offset, exclude,
+        f'diversity {tried} failed, rolled back {old_cc}')
+    if ok:
         sync_sui_titles(slotmap)
         run_gen_sub()
-        log(f"diversity slot {slot['slot']} KR rollback failed: {why}")
+        log(f"diversity slot {slot['slot']} {old_cc} rollback verified")
         return True
+    slot['state'] = 'released_waiting'
+    ss = state['slots'].setdefault(str(slot['slot']), {})
+    ss['retry_release'] = True
+    ss['next_retry_ts'] = int(time.time()) + SLOT_COOLDOWN
+    atomic_json(SLOT_MAP, slotmap)
+    atomic_json(STATE_FILE, state)
+    sync_sui_titles(slotmap)
+    run_gen_sub()
+    log(f"diversity slot {slot['slot']} {old_cc} rollback failed: {why}")
+    return True
+
+
+def validate_slotmap(slotmap):
+    slots = (slotmap or {}).get('slots')
+    if not isinstance(slots, list) or len(slots) != SLOT_COUNT:
+        return False
+    ids = [s.get('slot') for s in slots]
+    if len(set(ids)) != SLOT_COUNT or any(
+            not isinstance(i, int) or isinstance(i, bool) or i < 0 for i in ids):
+        return False
+    for s in slots:
+        cc = s.get('country') or ''
+        if len(cc) != 2 or not cc.isalpha() or cc != cc.upper():
+            return False
     return True
 
 
@@ -835,38 +932,35 @@ def main():
         return 0
     now = int(time.time())
     slotmap = load_json(SLOT_MAP, None)
-    if not slotmap:
-        log('slot-map unreadable')
+    if not validate_slotmap(slotmap):
+        log('slot-map invalid: expected exactly %d slots with unique ids '
+            'and bound countries' % SLOT_COUNT)
         return 1
+    alloc = slotmap['slots']
     state = load_json(STATE_FILE, {})
     state.setdefault('country_cooldown_until', {})
     state.setdefault('slots', {})
     cooldown = state['country_cooldown_until']
-    # Drop expired cooldowns.
     for cc in [c for c, until in cooldown.items() if until <= now]:
         del cooldown[cc]
 
-    bemby_slots = slotmap.get('bemby_slots') or []
-    alloc = [slotmap['main'], slotmap['main_kr']] + slotmap['slots'] + bemby_slots
     states = {}
     for a in alloc:
         try:
-            states[a['container']] = container_state(a['container'])
+            states[a['slot']] = slot_state(a)
         except Exception as e:
-            log(f"state read failed {a['container']}: {type(e).__name__}")
-            states[a['container']] = {}
+            log(f"state read failed slot {a['slot']}: {type(e).__name__}")
+            states[a['slot']] = {}
 
-    # Keep exclusion lists current even without a rebind: every slot avoids
-    # other slots' current egress IPs on its next strict pick.
-    egress_by_container = {
-        a['container']: (states[a['container']].get('egress.txt') or '').strip()
+    egress_by_slot = {
+        a['slot']: (states[a['slot']].get('egress.txt') or '').strip()
         for a in alloc
     }
     if not dry_run:
         for a in alloc:
-            others = {ip for c, ip in egress_by_container.items()
-                      if c != a['container'] and ip}
-            data_dir = os.path.join(build_dir(a['container']), 'data')
+            others = {ip for k, ip in egress_by_slot.items()
+                      if k != a['slot'] and ip}
+            data_dir = os.path.join(build_dir(a), 'data')
             try:
                 os.makedirs(data_dir, exist_ok=True)
                 isp_cache = state.setdefault('egress_isp', {})
@@ -899,17 +993,13 @@ def main():
 
     release_slot = None
     release_reason = None
-    for slot in slotmap['slots'] + bemby_slots:
-        if slot.get('source') == 'vpnbook':
-            continue  # fixed external server, no pool release/rebind
+    for slot in alloc:
         key = str(slot['slot'])
         ss = state['slots'].setdefault(key, {})
-        cst = states[slot['container']]
+        cst = states[slot['slot']]
         pool = cst.get('pool-state.json') or {}
         rel = cst.get('release.json') or {}
-
-        # Track vanished bound-country pool (valid Worker observations only).
-        if (pool.get('valid_observation') and pool.get('cc') == slot['country']):
+        if pool.get('valid_observation') and pool.get('cc') == slot['country']:
             if (pool.get('clean_count') or 0) == 0:
                 if ss.get('last_pool_ts') != pool.get('ts'):
                     ss['last_pool_ts'] = pool.get('ts')
@@ -919,13 +1009,10 @@ def main():
                 ss['missing_obs'] = 0
                 ss.pop('missing_since', None)
                 ss['last_pool_ts'] = pool.get('ts')
-
         trigger = None
         if ss.get('retry_release') and now >= int(ss.get('next_retry_ts') or 0):
             trigger = 'retry_after_cooldown'
             ss['pending_release_ts'] = now
-        if trigger:
-            pass
         elif rel and rel.get('cc') == slot['country'] and rel.get('ts', 0) > int(ss.get('last_release_processed_ts') or 0):
             trigger = rel.get('reason') or 'release'
             ss['pending_release_ts'] = rel.get('ts')
@@ -934,86 +1021,63 @@ def main():
               and now - int(ss['missing_since']) >= GRACE_SECONDS):
             trigger = 'pool_missing_grace_expired'
             ss['pending_release_ts'] = now
-
         if trigger and release_slot is None:
-            # Slot switch cooldown, except a first release with no prior rebind.
             last_rebind = int(ss.get('last_rebind_ts') or 0)
             next_retry = int(ss.get('next_retry_ts') or 0)
             if now < next_retry or (last_rebind and now - last_rebind < SLOT_COOLDOWN):
                 log(f"slot {slot['slot']} {slot['country']} release {trigger} held by slot cooldown")
             else:
                 release_slot, release_reason = slot, trigger
-        # Continue scanning so missing-pool tracking stays current for all.
-
 
     if not release_slot and not dry_run:
         sync_sui_titles(slotmap)
-        # Global egress dedup repair: same-country slots can converge after
-        # restarts.  Re-pick one duplicate slot in its bound country with all
-        # other egresses excluded; do not release the country for this.
+        # Global egress dedup repair: same-country slots can converge
+        # after restarts; re-pick one duplicate in its bound country.
         by_egress = collections.defaultdict(list)
         for a in alloc:
-            ip = egress_by_container.get(a['container']) or ''
+            ip = egress_by_slot.get(a['slot']) or ''
             if ip:
                 by_egress[ip].append(a)
         dup_slots = []
         for ip, group in by_egress.items():
             if len(group) > 1:
-                dup_slots.extend([a for a in group if a in slotmap['slots'] + bemby_slots and a.get('source') != 'vpnbook'])
+                dup_slots.extend(group)
         if dup_slots:
             slot = sorted(dup_slots, key=lambda a: a['slot'])[-1]
             ss = state['slots'].setdefault(str(slot['slot']), {})
             if now - int(ss.get('last_duplicate_repair_ts') or 0) >= SLOT_COOLDOWN:
                 ss['last_duplicate_repair_ts'] = now
                 atomic_json(STATE_FILE, state)
-                exclude = {ip for c, ip in egress_by_container.items()
-                           if c != slot['container'] and ip}
-                for other in [slotmap['main_kr']] + slotmap['slots'] + bemby_slots:
+                exclude = {ip for k, ip in egress_by_slot.items()
+                           if k != slot['slot'] and ip}
+                for other in alloc:
                     if other is slot:
                         continue
-                    cand = states[other['container']].get('candidate_ips') or []
+                    cand = states[other['slot']].get('candidate_ips') or []
                     if cand:
                         exclude.add(cand[int(other.get('offset') or 0) % len(cand)])
                 log(f"slot {slot['slot']} duplicate egress repair in {slot['country']}")
-                lock_path = os.path.join(build_dir(slot['container']), 'data', 'rebind.lock')
-                try:
-                    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
-                    open(lock_path, 'w').write(str(now) + '\n')
-                    apply_binding(slot, slot['country'], int(slot.get('offset') or 0), exclude)
-                    ok, why = refresh_and_pick(slot)
-                except Exception as e:
-                    ok, why = False, type(e).__name__
-                finally:
-                    try:
-                        os.remove(lock_path)
-                    except OSError:
-                        pass
+                ok, why, egress = _rebind_slot(
+                    slotmap, state, slot, slot['country'],
+                    int(slot.get('offset') or 0), exclude,
+                    'duplicate egress repair')
                 if ok:
-                    cst = container_state(slot['container'])
-                    egress = (cst.get('egress.txt') or '').strip()
-                    others = {ip for c, ip in egress_by_container.items()
-                              if c != slot['container'] and ip}
-                    if egress and egress not in others and (cst.get('exit_cc.txt') or '').strip() == slot['country']:
-                        set_score_from_egress(slot['container'], egress)
-                        ss['last_rebind_ts'] = int(time.time())
-                        atomic_json(STATE_FILE, state)
-                        sync_sui_titles(slotmap)
-                        run_gen_sub()
-                        log(f"slot {slot['slot']} duplicate egress repaired")
-                        return 0
-                    why = 'post_pick_verification_failed'
-                log(f"slot {slot['slot']} duplicate egress repair failed: {why}")
+                    ss['last_rebind_ts'] = int(time.time())
+                    atomic_json(STATE_FILE, state)
+                    sync_sui_titles(slotmap)
+                    run_gen_sub()
+                    log(f"slot {slot['slot']} duplicate egress repaired")
+                else:
+                    log(f"slot {slot['slot']} duplicate egress repair failed: {why}")
                 return 0
     if not release_slot:
         if not dry_run:
-            # Self-use (phone) slots follow official sticky binding:
-            # no proactive diversity rebalance; a slot only changes
-            # country after release. Bemby slots are unaffected.
-            # Official fraud-score acceptance runs here each round.
             try:
-                check_self_scam(slotmap, state, egress_by_container, now)
+                if not diversity_rebalance(slotmap, state, cooldown,
+                                           egress_by_slot, states):
+                    check_scam(slotmap, state, egress_by_slot, now)
             except Exception as e:
-                log(f'scam check failed: {type(e).__name__}')
+                log(f'diversity/scam check failed: {type(e).__name__}')
             atomic_json(STATE_FILE, state)
             sync_sui_titles(slotmap)
             run_gen_sub()
@@ -1043,85 +1107,48 @@ def main():
         return 1
 
     attempted = []
-    is_bemby = slot in bemby_slots
-    group = bemby_slots if is_bemby else slotmap['slots']
     for attempt in range(MAX_ATTEMPTS_PER_RELEASE):
-        occupied = {s['country'] for s in group if s is not slot}
-        counts = collections.Counter(s['country'] for s in alloc if s is not slot and 'country' in s)
-        exclude = {ip for c, ip in egress_by_container.items()
-                   if c != slot['container'] and ip}
-        # Also avoid other slots' first-choice candidates where known.
-        for s in [slotmap['main_kr']] + slotmap['slots'] + bemby_slots:
+        counts = collections.Counter(
+            s['country'] for s in alloc if s is not slot)
+        exclude = {ip for k, ip in egress_by_slot.items()
+                   if k != slot['slot'] and ip}
+        for s in alloc:
             if s is slot:
                 continue
-            cand = states[s['container']].get('candidate_ips') or []
+            cand = states[s['slot']].get('candidate_ips') or []
             off = int(s.get('offset') or 0)
             if cand:
                 exclude.add(cand[off % len(cand)])
-        choice = choose_replacement(pool, occupied, cooldown, int(time.time()),
-                                     exclude, counts,
-                                     allow_jp=is_bemby,
-                                     depth_first=is_bemby,
-                                     allow_fallback=is_bemby)
+        choice = choose_replacement(pool, counts, cooldown,
+                                    int(time.time()), exclude)
         if not choice:
             break
-        cc, offset, duplicate = choice
-        if not is_bemby and cc == 'JP':  # self multi-region must never bind JP (official)
-            log(f"slot {slot['slot']} rebind blocked: JP excluded for self multi-region")
-            break
+        cc, offset = choice
         attempted.append(cc)
         log(f"slot {slot['slot']} rebind attempt {attempt+1}: {old_cc}->{cc} "
-            f"offset={offset} duplicate={duplicate} pool_depth={len(pool.get(cc) or [])}")
-        slot['country'] = cc
-        slot['offset'] = offset
-        slot['state'] = 'rebinding'
-        slot['note'] = f'official-release {release_reason}; previous {old_cc}'
-        atomic_json(SLOT_MAP, slotmap)
-        lock_path = os.path.join(build_dir(slot['container']), 'data', 'rebind.lock')
-        try:
-            os.makedirs(os.path.dirname(lock_path), exist_ok=True)
-            open(lock_path, 'w').write(str(int(time.time())) + '\n')
-            apply_binding(slot, cc, offset, exclude)
-            ok, why = refresh_and_pick(slot)
-        except Exception as e:
-            ok, why = False, type(e).__name__
-        finally:
-            try:
-                os.remove(lock_path)
-            except OSError:
-                pass
+            f"offset={offset} pool_depth={len(pool.get(cc) or [])}")
+        ok, why, egress = _rebind_slot(
+            slotmap, state, slot, cc, offset, exclude,
+            f'official-release {release_reason}; previous {old_cc}')
         if ok:
-            cst = container_state(slot['container'])
-            egress = (cst.get('egress.txt') or '').strip()
-            exit_cc = (cst.get('exit_cc.txt') or '').strip()
-            others = {ip for c, ip in egress_by_container.items()
-                      if c != slot['container'] and ip}
-            if exit_cc != cc or not egress or egress in others:
-                ok, why = False, 'post_pick_verification_failed'
-            else:
-                set_score_from_egress(slot['container'], egress)
-                slot['state'] = 'bound'
-                ss['last_rebind_ts'] = int(time.time())
-                ss['missing_obs'] = 0
-                ss.pop('missing_since', None)
-                ss.pop('next_retry_ts', None)
-                ss.pop('retry_release', None)
-                atomic_json(SLOT_MAP, slotmap)
-                atomic_json(STATE_FILE, state)
-                sync_sui_titles(slotmap)
-                run_gen_sub()
-                log(f"slot {slot['slot']} rebound to {cc} verified")
-                return 0
+            ss['last_rebind_ts'] = int(time.time())
+            ss['missing_obs'] = 0
+            ss.pop('missing_since', None)
+            ss.pop('next_retry_ts', None)
+            ss.pop('retry_release', None)
+            atomic_json(STATE_FILE, state)
+            sync_sui_titles(slotmap)
+            run_gen_sub()
+            log(f"slot {slot['slot']} rebound to {cc} verified")
+            return 0
         log(f"slot {slot['slot']} rebind to {cc} failed: {why}")
         cooldown[cc] = int(time.time()) + COUNTRY_COOLDOWN
         atomic_json(STATE_FILE, state)
-        # Refresh egress map before another attempt.
-        egress_by_container[slot['container']] = ''
+        egress_by_slot[slot['slot']] = ''
 
+    slot['country'] = old_cc
     slot['state'] = 'released_waiting'
     ss['next_retry_ts'] = int(time.time()) + SLOT_COOLDOWN
-    # Force a fresh release trigger after cooldown even though the container
-    # release file was consumed.
     ss['retry_release'] = True
     atomic_json(SLOT_MAP, slotmap)
     atomic_json(STATE_FILE, state)

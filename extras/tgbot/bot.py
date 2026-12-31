@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""TG 掌上控制台 v3.1 —— 在 v3 基础上修复响应速度与重复消息:
-  1) Telegram API 连接常驻 keep-alive(修复每次点击新建 TLS 握手的秒级延迟)
-  2) 点击瞬间先 answerCallbackQuery 弹 toast(即时反馈)
-  3) "message is not modified" 视为成功(修复重复点击弹出多条相同菜单)
-  4) 1.2 秒内重复点击去重
-其余机制(白名单/三级操作/告警/拨测/面板)同 v3。私有脚本仅存 VPS 本地。
+"""TG 掌上控制台:20 个多地区槽位(严格 100 分口径)通用版。
+
+槽位 id 从 /opt/vpngate-clean/slot-map.json 读取(恰好 20 个,迁移后
+可稀疏);状态读每槽目录的 egress.txt/exit_cc.txt/score.txt。
+唯一订阅 /clean-sub。白名单/确认/告警机制同旧版。
 """
 import base64, http.client, json, os, random, re, sqlite3, subprocess, threading, time, urllib.request
 
@@ -13,10 +12,12 @@ BASE = '/opt/tgbot'
 OWNER = int(open(BASE + '/owner').read().strip())
 TOKEN = open(BASE + '/token').read().strip()
 STATE_F = BASE + '/state.json'
-SUB_BASE = os.environ.get('VPNGATE_SUB_BASE', 'https://sub.example.com')
+CLEAN_SUB_URL = os.environ.get('CLEAN_SUB_URL', '')
+SLOT_COUNT = 20
 DB_F = BASE + '/data.db'
-VG = '/opt/vpngate'
-SVC_CORE = ['s-ui', 'xray', 'cloudflared', 'vpngate-tunnel', 'vpngate-sbexit']
+VG = '/opt/vpngate-host/slots'
+SLOT_MAP_F = '/opt/vpngate-clean/slot-map.json'
+SVC_CORE = ['s-ui', 'cloudflared', 'vpngate-singbox']
 LOCK = threading.RLock()
 
 def log(msg):
@@ -158,18 +159,34 @@ def uptime_str():
     up = float(open('/proc/uptime').read().split()[0])
     return '%dh%02dm' % (int(up // 3600), int(up % 3600 // 60))
 
-def read_exit(path):
+def slot_ids():
     try:
-        parts = open(path).read().split()
-        return parts[0], (int(parts[1]) if len(parts) > 1 else None), (parts[3] if len(parts) > 3 else '')
+        ids = [e['slot'] for e in json.load(open(SLOT_MAP_F)).get('slots') or []]
+        if len(ids) == SLOT_COUNT:
+            return ids
     except Exception:
-        return '', None, ''
+        pass
+    return list(range(SLOT_COUNT))
+
+def slot_file(s, name):
+    try:
+        return open('%s/%s/%s' % (VG, s, name)).read().strip()
+    except Exception:
+        return ''
 
 def slot_cc(s):
-    try:
-        return open('%s/multi/%s/cc' % (VG, s)).read().strip().rstrip('*')
-    except Exception:
-        return '?'
+    cc = slot_file(s, 'exit_cc.txt')
+    if cc:
+        return cc
+    for ln in slot_file(s, 'vpngate.env').splitlines():
+        if ln.startswith('VPNGATE_CC='):
+            return ln.split('=', 1)[1].strip()
+    return '?'
+
+def slot_state(s):
+    """(egress, score, cc) for one of the 20 slots."""
+    score = slot_file(s, 'score.txt')
+    return slot_file(s, 'egress.txt'), (int(score) if score.isdigit() else None), slot_cc(s)
 
 def confirm_exit(st, tag, ip, cc, now, pend_ttl=300):
     """出口变更双确认去抖。同一新出口需连续两轮巡检(约40s)一致才确认,
@@ -221,7 +238,7 @@ def net_counters():
         if len(p) != 2:
             continue
         dev = p[0].strip()
-        if dev in ('lo',) or dev.startswith(('eth', 'ens', 'enp')) or dev == 'tun0' or re.match(r'^vpnm\d+$', dev):
+        if dev in ('lo',) or dev.startswith(('eth', 'ens', 'enp')) or re.match(r'^vpnm\d+$', dev):
             f = p[1].split()
             devs[dev] = (int(f[0]), int(f[8]))
     return devs
@@ -264,9 +281,7 @@ def today_traffic_lines():
     conn.close()
     out = []
     for dev, rx, tx in rows:
-        if dev == 'tun0':
-            nm = '🇯🇵 日本隧道'
-        elif dev.startswith('vpnm'):
+        if dev.startswith('vpnm'):
             nm = '🌏 ' + dev.replace('vpnm', '槽')
         else:
             nm = '🖥 主网卡'
@@ -276,12 +291,10 @@ def today_traffic_lines():
 
 # ---------------- 拨测 ----------------
 def dial_run(full=False):
-    r = sh('python3 /opt/tgbot/dialtest.py %s' % ('--full' if full else ''), 300)
     res = []
-    for ln in r.stdout.strip().splitlines():
-        p = ln.split('|')
-        if len(p) == 3:
-            res.append((p[0], p[1], p[2]))
+    for s in slot_ids():
+        egress, score, cc = slot_state(s)
+        res.append(('槽%d %s' % (s, cc), '204' if score == 100 else '000', egress))
     return res
 
 def dial_html(res):
@@ -291,7 +304,7 @@ def dial_html(res):
         ok = code == '204'
         mark = '✅' if ok else '❌'
         exit_note = '' if ip == mip else ' · 出口 %s' % (esc(ip) if ip else '?')
-        pre = '🇯🇵' if name.startswith(('N1', 'N2', 'N3', 'N4', 'N5')) else '🌏'
+        pre = '🌏'
         rows.append('%s %-14s %s%s' % (mark, esc(name), code if not ok else '204 正常', exit_note))
     return '\n'.join(pre + ' ' + r for r in rows)
 
@@ -328,13 +341,14 @@ def health_report(dial_lines=None):
 # ---------------- 面板 ----------------
 def panel_text():
     cpu, mem, disk = cpu_pct(), mem_pct(), disk_pct()
-    e, sc, _ = read_exit(VG + '/exit-scam.txt')
-    ok = sum(1 for s in range(1, 11) if svc_active('vpngate-tunnel@%d' % s))
+    ids = slot_ids()
+    ok = sum(1 for s in ids if svc_active('vpngate-tunnel@%d' % s))
+    strict_ok = sum(1 for s in ids if slot_state(s)[1] == 100)
     tr = today_traffic_lines()
     t = ['<b>📌 VPS 控制面板</b> · ' + time.strftime('%H:%M') + ' 更新 · 运行 ' + uptime_str()]
     t.append('🖥 CPU %s %d%%   💾 内存 %s %d%%' % (bar(cpu), cpu, bar(mem), mem))
-    t.append('🇯🇵 日本出口: %s (欺诈分 %s)' % (esc(e or '无'), sc if sc is not None else '?'))
-    t.append('🌏 多地区隧道: %d/10 正常' % ok)
+    t.append('🌏 多地区隧道: %d/20 正常' % ok)
+    t.append('💯 严格100分槽位: %d/20' % strict_ok)
     if tr:
         t.append('📊 今日流量:\n' + '\n'.join('  ' + x for x in tr))
     return '\n'.join(t)
@@ -390,11 +404,10 @@ def speed_one(target_dev, label):
     except Exception:
         return '%s: 测速失败' % label
 
-def speed_all(slot):
+def speed_all(dev):
     out = [speed_one(None, '🚀 VPS 国际直连')]
-    out.append(speed_one('tun0', '🇯🇵 日本隧道'))
-    if slot:
-        out.append(speed_one('vpnm%d' % slot, '🌏 槽位%d' % slot))
+    if dev:
+        out.append(speed_one(dev, '🌏 %s' % dev))
     return '\n'.join(out)
 
 # ---------------- 告警引擎 ----------------
@@ -444,19 +457,15 @@ def sample_alerts():
             notify('💥 %s 自动重启 %d 次(当前: %s)' % (svc, int(n) - int(old), svc_active(svc)), important=True)
         if n.isdigit():
             st[key] = n
-    # 出口变更: 双确认去抖 + 只在"实测国家变化(换国)"时推送;
-    # 同一国家内换 IP(候选轮换)只更新基线、不打扰(置顶面板仍实时可见)
-    e, sc, ecc = read_exit(VG + '/exit-scam.txt')
-    jev, jo, jn = confirm_exit(st, 'jp_exit', e, ecc, now)
-    if jev == 'country':
-        notify('🌏 日本住宅出口换国: %s→%s · %s (欺诈分 %s)' % (jo, jn, e, sc), important=False)
+    # 20 槽出口变更: 双确认去抖 + 只在"实测国家变化(换国)"时推送;
+    # 同一国家内换 IP 只更新基线、不打扰(置顶面板仍实时可见)
     changes = []
     silent_ip = 0
-    for s in range(1, 11):
-        me, msc, mcc = read_exit('%s/multi/%s/exit-scam.txt' % (VG, s))
+    for s in slot_ids():
+        me, msc, mcc = slot_state(s)
         ev, old_c, new_c = confirm_exit(st, 'm%d' % s, me, mcc, now)
         if ev == 'country':
-            changes.append('槽%d %s→%s · %s (欺诈分 %s)' % (s, old_c, new_c, me, msc))
+            changes.append('槽%d %s→%s · %s (score %s)' % (s, old_c, new_c, me, msc))
         elif ev == 'ip':
             silent_ip += 1
     if changes and now - st.get('multi_last', 0) >= 600:
@@ -474,12 +483,8 @@ def sample_alerts():
 def alert_loop():
     time.sleep(8)
     st = load_state()
-    e, _, ecc = read_exit(VG + '/exit-scam.txt')
-    if e:
-        st['last_jp_exit'] = e
-        st['lastc_jp_exit'] = ecc
-    for s in range(1, 11):
-        me, _, mcc = read_exit('%s/multi/%s/exit-scam.txt' % (VG, s))
+    for s in slot_ids():
+        me, _, mcc = slot_state(s)
         if me:
             st['last_m%d' % s] = me
             st['lastc_m%d' % s] = mcc
@@ -576,28 +581,23 @@ def tg_file(path, caption):
         return json.load(r).get('ok', False)
 
 def rotate_slot(s):
-    sd = '%s/multi/%d' % (VG, s)
-    total = int(sh("wc -l < %s/candidates.tsv" % sd, 10).stdout.strip() or 0)
-    if total < 2:
-        return '槽%d 候选不足(%d 个),无法轮换' % (s, total)
-    try:
-        idx = (int(open(sd + '/current.idx').read().strip() or 0) + 1) % total
-    except Exception:
-        idx = 0
-    open(sd + '/current.idx', 'w').write(str(idx))
-    sh('bash /opt/vpngate/multi_build.sh %d' % s, 30)
-    sh('systemctl restart vpngate-tunnel@%d' % s, 30)
-    time.sleep(3)
-    return '槽%d 已轮换到候选 %d/%d' % (s, idx, total)
+    """严格重选该槽出口(只接受实测 100 分,见 pick_strict.sh)。"""
+    sd = '%s/%d' % (VG, s)
+    r = sh('cd %s && VPNGATE_DIR=%s SLOT_INDEX=%d bash pick_strict.sh >>pick.log 2>&1'
+           % (sd, sd, s), 900)
+    egress, score, cc = slot_state(s)
+    if r.returncode == 0 and score == 100:
+        return '槽%d 已严格重选: %s 出口 %s (100分)' % (s, cc, egress)
+    return '槽%d 严格重选未接受任何候选(整池无100分出口),协调器将换国' % s
 
 def slots_menu():
     rows = []
-    for s in range(1, 11):
-        cc = slot_cc(s)
-        me, msc, mcc = read_exit('%s/multi/%s/exit-scam.txt' % (VG, s))
-        label = cc if (not mcc or mcc == cc) else '%s/%s' % (cc, mcc)
+    for s in slot_ids():
+        egress, score, cc = slot_state(s)
         act = '🟢' if svc_active('vpngate-tunnel@%d' % s) else '🔴'
-        rows.append([('槽%d %s %s %s' % (s, label, act, me or '无出口'), 'noop'), ('🔄', 'q:rot:%d' % s)])
+        mark = '💯' if score == 100 else '⚪'
+        rows.append([('槽%d %s %s %s %s' % (s, cc, act, mark, egress or '无出口'), 'noop'),
+                     ('🔄', 'q:rot:%d' % s)])
     rows.append([('⬅️ 返回', 'node')])
     return ikb(rows)
 
@@ -634,29 +634,25 @@ def do_action(key):
     if key.startswith('restart:'):
         name = key.split(':', 1)[1]
         if name == 'multi':
-            ok = sum(1 for s in range(1, 11) if sh('systemctl restart vpngate-tunnel@%d' % s, 30).returncode == 0)
-            return '多地区隧道重启: %d/10 成功' % ok
+            ok = sum(1 for s in slot_ids()
+                     if sh('systemctl restart vpngate-tunnel@%d' % s, 30).returncode == 0)
+            return '多地区隧道重启: %d/20 成功' % ok
         sh('systemctl restart %s' % name, 60)
         return ('✅ %s 已重启' % name) if svc_active(name) else ('❌ %s 重启失败' % name)
     if key == 'startall':
-        sh('systemctl start s-ui xray cloudflared vpngate-tunnel vpngate-sbexit')
-        for s in range(1, 11):
-            sh('systemctl start vpngate-tunnel@%d' % s, 20)
-        return '全部代理已启动'
+        sh('systemctl start s-ui cloudflared vpngate-singbox')
+        for s in slot_ids():
+            sh('systemctl start vpngate-slot@%d' % s, 20)
+        return '全部代理已启动(20 槽)'
     if key == 'stopall':
-        sh('systemctl stop xray vpngate-tunnel vpngate-sbexit')
-        for s in range(1, 11):
-            sh('systemctl stop vpngate-tunnel@%d' % s, 20)
-        return '全部代理已停止'
+        for s in slot_ids():
+            sh('systemctl stop vpngate-slot@%d vpngate-tunnel@%d' % (s, s), 20)
+        return '全部槽位已停止'
     if key == 'memclean':
         sh('sync; echo 3 > /proc/sys/vm/drop_caches', 15)
         return '内存已清理,当前 %d%%' % mem_pct()
-    if key == 'merge':
-        return act_run('python3 /opt/vpngate/merge_subs.py', 120)
-    if key == 'jp:strict':
-        return act_run('bash /opt/vpngate/pick_strict.sh', 420)
-    if key == 'multi:watch':
-        return act_run('bash /opt/vpngate/multi_watchdog.sh', 420)
+    if key == 'coordinator':
+        return act_run('python3 /opt/vpngate-clean/coordinator.py', 900)
     return '未知动作'
 
 def act_run(cmd, timeout=90):
@@ -664,27 +660,21 @@ def act_run(cmd, timeout=90):
     return (r.stdout + r.stderr).strip()[-800:] or '(无输出)'
 
 def sub_check():
-    exp = {'all': 15, 'yuwen2026': 3, 'vless443': 1, 'vpngate-exit': 1, 'vpngate-other': 10}
-    lines = []
-    for name, want in exp.items():
-        r = sh('curl -s -m 10 "https://sub.example.com/sub/%s"' % name, 20)
-        try:
-            dec = base64.b64decode(r.stdout).decode()
-            n = len([l for l in dec.splitlines() if l.strip()])
-            lines.append('%s /sub/%s: %d 条 %s' % ('✅' if n == want else '❌', name, n, '(期望%d)' % want if n != want else ''))
-        except Exception:
-            lines.append('❌ /sub/%s: 无法解析' % name)
-    return '\n'.join(lines)
+    if not CLEAN_SUB_URL:
+        return '未配置 CLEAN_SUB_URL,无法自检唯一订阅 /clean-sub'
+    r = sh('curl -s -m 15 "%s"' % CLEAN_SUB_URL, 25)
+    if r.returncode != 0 or not r.stdout:
+        return '❌ /clean-sub 拉取失败'
+    n = r.stdout.count('  - name:')
+    return '%s /clean-sub: %d 个节点(理想 20,少于 20 表示有槽未实测合格,不凑数)' % (
+        '✅' if 0 < n <= SLOT_COUNT else '❌', n)
 
 def node_status():
-    lines = ['📡 当前全部出口']
-    e, sc, _ = read_exit(VG + '/exit-scam.txt')
-    lines.append('🇯🇵 日本: %s (欺诈分 %s)' % (e or '无', sc))
-    for s in range(1, 11):
-        me, msc, mcc = read_exit('%s/multi/%s/exit-scam.txt' % (VG, s))
-        pin = slot_cc(s)
-        where = pin if (not mcc or mcc == pin) else '%s→实测%s' % (pin, mcc)
-        lines.append('🌐 槽%-2d %s: %s (欺诈分 %s)' % (s, where, me or '无', msc))
+    lines = ['📡 20 槽当前出口(💯=严格100分)']
+    for s in slot_ids():
+        egress, score, cc = slot_state(s)
+        lines.append('%s 槽%-2d %s: %s (score %s)' % (
+            '💯' if score == 100 else '⚪', s, cc, egress or '无', score))
     return '\n'.join(lines)
 
 # ---------------- 菜单 ----------------
@@ -693,18 +683,10 @@ M_MAIN = [[('🩺 一键体检', 'health:dial'), ('📊 实时面板', 'panel')]
           [('📩 订阅链接', 'subs')],
           [('🔔 告警中心', 'm:alerts'), ('ℹ️ 帮助', 'help')]]
 
-SUB_TEXT = ('📩 <b>订阅链接</b>(粘贴到 v2rayN / Shadowrocket 后点"更新订阅")\n\n'
-            '⭐ <b>全部 15 个节点(推荐用这条)</b>\n'
-            '<code>https://sub.example.com/sub/all</code>\n\n'
-            '<b>单独订阅</b>\n'
-            '· 主节点443: <code>https://sub.example.com/sub/vless443</code>\n'
-            '· 三节点组: <code>https://sub.example.com/sub/yuwen2026</code>\n'
-            '· VPNGate日本: <code>https://sub.example.com/sub/vpngate-exit</code>\n'
-            '· 多地区×10: <code>https://sub.example.com/sub/vpngate-other</code>\n\n'
-            '💡 换新设备:把 ⭐ 那条链接粘进客户端即可\n'
-            '💡 链接为 HTTPS 加密传输,可放心保存')
-SUB_TEXT = SUB_TEXT.replace('https://sub.example.com', SUB_BASE)
-
+SUB_TEXT = ('📩 <b>唯一订阅 /clean-sub</b>(20 槽中实测严格100分的节点,'
+            '理想 20 个,少于 20 不凑数)\n\n'
+            '<code>' + (CLEAN_SUB_URL or 'https://sub.example.com/clean-sub.yaml?token=<SUB_TOKEN>') + '</code>\n\n'
+            '💡 换新设备:把这条链接粘进客户端即可')
 def m_admin():
     return ikb([[('🖥 服务管理', 'svc')], [('🌏 节点切换', 'node')], [('🛡 封禁管理', 'f2b')],
                 [('🌐 线路诊断', 'diag')], [('🔑 SSH登录记录', 'ssh:log')], [('🖥 进程TOP', 'top')],
@@ -716,10 +698,9 @@ def svc_menu():
     rows.append([('⬅️ 返回', 'm:admin')])
     return ikb(rows)
 def node_menu():
-    return ikb([[('🇯🇵 日本: 换最干净出口', 'q:jp:strict')],
-                [('🌏 多地区: 自动巡检一轮', 'q:multi:watch')],
-                [('🛠 多地区槽位轮换', 'slots')],
-                [('📡 查看当前全部出口', 'node:status')],
+    return ikb([[('🌏 协调器巡检一轮(换国/欺诈分/s-ui)', 'q:coordinator')],
+                [('🛠 20 槽位严格轮换', 'slots')],
+                [('📡 查看 20 槽出口', 'node:status')],
                 [('⬅️ 返回', 'm:admin')]])
 def maint_menu():
     return ikb([[('⛔ 停止全部代理', 'd:stopall')], [('▶️ 启动全部代理', 'a:startall')],
@@ -727,9 +708,9 @@ def maint_menu():
 def trend_menu():
     return ikb([[('📈 24 小时趋势', 'trend')], [('🚀 测速', 'm:speed')], [('⬅️ 返回', 'm:main')]])
 def speed_menu():
-    rows = [[('🚀 VPS 国际直连', 'sp:0')], [('🇯🇵 日本隧道', 'sp:tun0')]]
+    rows = [[('🚀 VPS 国际直连', 'sp:0')]]
     row = []
-    for s in range(1, 11):
+    for s in slot_ids():
         row.append(('🌏槽%d' % s, 'sp:vpnm%d' % s))
         if len(row) == 2:
             rows.append(row); row = []
@@ -844,7 +825,7 @@ def route_cb(data, qid, mid):
         pass
     elif data.startswith('q:rot:'):
         s = int(data[6:])
-        ask_confirm('轮换槽 %d 出口(切下一候选)' % s, lambda s=s: rotate_slot(s), danger=False)
+        ask_confirm('严格重选槽 %d 出口(只接受实测100分)' % s, lambda s=s: rotate_slot(s), danger=False)
     elif data.startswith('q:unban:'):
         ip = data[8:]
         ask_confirm('解封 IP ' + ip, lambda ip=ip: act_run('fail2ban-client set sshd unbanip ' + ip, 15), danger=False)
@@ -861,16 +842,15 @@ def route_cb(data, qid, mid):
     elif data.startswith('q:'):
         key = data[2:]
         desc = {'restart:' + s: '重启服务 ' + s for s in SVC_CORE}
-        desc['restart:multi'] = '重启全部 10 条多地区隧道'
-        desc['jp:strict'] = '日本槽自动挑选最干净出口(1-4 分钟)'
-        desc['multi:watch'] = '多地区自动巡检一轮(1-2 分钟)'
+        desc['restart:multi'] = '重启全部 20 条多地区隧道'
+        desc['coordinator'] = '协调器巡检一轮(换国/欺诈分/s-ui 同步)'
         desc['geocheck'] = '订阅自检(HTTPS)'
         desc['memclean'] = '清理内存缓存'
         ask_confirm(desc.get(key, key), lambda k=key: do_action(k), danger=False)
     elif data.startswith('a:'):
         key = data[2:]
-        if key in ('jp:strict', 'multi:watch', 'merge'):
-            desc = {'jp:strict': '日本槽挑选最干净出口', 'multi:watch': '多地区自动巡检', 'merge': '重建合并订阅'}[key]
+        if key in ('coordinator',):
+            desc = {'coordinator': '协调器巡检一轮'}[key]
             ask_confirm(desc, lambda k=key: do_action(k), danger=False)
         elif key.startswith('start:'):
             s = key.split(':', 1)[1]

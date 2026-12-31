@@ -1,33 +1,30 @@
-import shlex
 #!/usr/bin/env python3
-# Authors: @ZJH233-tech & Doubao AI(配套 vpngate-clean-mihomo Worker)
-# VPNGate 实时优选器(VPS 转换层 / 可独立运行)
-# 1) 数据源:优先自建 Cloudflare Worker /api/servers(已解析、带缓存、带 IP 纯净度画像),
-#    未配置 Worker 或其不可用时回源 VPNGate 官方 CSV。
-# 2) 默认"纯净优先":非代理/非机房/clean>=50 的干净住宅/ISP 节点排最前,
-#    官方公共集群(已知公共代理,风险较高)排候选池后部兜底;组内按 score->ping->speed。
-#    设环境变量 VPNGATE_CLEAN=0 可回到速度优先。
-# 3) 重写候选池 nodes/*.ovpn + candidates.tsv(供 watchdog / build_running 使用)。
-# 4) 稳定性优先:定时刷新只更新候选池,绝不主动重连;仅当 watchdog 判定不健康并显式
-#    --switch-top 时,才平滑切到实时榜首。
-#
-# 重构修改(相对仓库初版):
-#   - current.idx / candidates.tsv 首列改为十进制无前导零,
-#     修复 watchdog "$((IDX+1))" 在 08/09 时被 bash 当作非法八进制的 bug。
-#
-# 配置(环境变量,或写进 $VPNGATE_DIR/vpngate.env,每行 KEY=VALUE):
-#   VPNGATE_DIR    工作目录,默认 /opt/vpngate
-#   VPNGATE_WORKER 自建 Worker 的 /api/servers 地址;留空则只用官方 CSV
-#   VPNGATE_CC     限定国家(两位代码),默认 JP;置空表示全球
-#   VPNGATE_CLEAN  1=纯净优先(默认),0=速度优先
-#   POOL           候选池大小,默认 12
-import sys, os, csv, json, base64, re, subprocess, urllib.request, io, time, fcntl
+# VPNGate 候选刷新(每槽位一份):只保留严格合格候选。
+# 合格口径(全链路同一标准,fail-closed):
+#   绑定国一致 + clean 恰好 100 + proxy=false + hosting=false
+#   + 速度 >= 3Mbps + OpenVPN TCP 配置完整。
+# 分数缺失/异常、proxy/hosting 未知,一律不合格,不存在降分兜底。
+# VPNGATE_CC 必填:缺失或非法时不默认任何国家,候选池清空并报错。
+# 数据源:优先自建 Worker /api/servers(带纯净度画像);Worker 不可用时
+# 回源 VPNGate 官方 CSV 并用 ip-api 批量画像按同一公式评分。
+# 定时刷新只更新候选池,绝不主动重连;score.txt 由健康检查/严格挑选维护。
+import base64
+import csv
+import fcntl
+import io
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
 
 WORKDIR = os.environ.get('VPNGATE_DIR', '/opt/vpngate')
 
 
 def _load_env(path):
-    """从 KEY=VALUE 文件加载配置(不覆盖已存在的环境变量),文件缺失则忽略。"""
     try:
         with open(path) as ef:
             for ln in ef:
@@ -46,13 +43,18 @@ os.chdir(WORKDIR)
 
 WORKER = os.environ.get('VPNGATE_WORKER', '').strip().rstrip('/')
 OFFICIAL = 'https://www.vpngate.net/api/iphone/'
-OFFICIAL_PREFIX = '219.100.37.'   # VPNGate 官方日本公共集群(SoftEther 研究机构 ASN)
 MIN_SPEED = 3_000_000
 try:
     POOL = max(3, int(os.environ.get('POOL', '12')))
 except ValueError:
     POOL = 12
 UA = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36'}
+HOSTING_KEYWORDS = re.compile(
+    r'(vpn|proxy|softether|hosting|datacenter|data.?center|cloud|vps|'
+    r'colocation|m247|digitalocean|ovh|hetzner|choopa|vultr|linode|'
+    r'amazon|aws|google|microsoft|azure|oracle|alibaba|tencent|'
+    r'quadranet|reliablesite|psychz|netcup|contabo|leaseweb|nforce|'
+    r'server|servers?)', re.I)
 
 
 def log(msg):
@@ -62,11 +64,15 @@ def log(msg):
         f.write(line + '\n')
 
 
+def bound_cc():
+    cc = os.environ.get('VPNGATE_CC', '').strip().upper()
+    return cc if len(cc) == 2 and cc.isalpha() else ''
+
+
 def http_get(url, timeout=60):
     if WORKER and url.startswith(WORKER):
-        # Machine token only: read from restricted file, never argv/log.
         token_file = os.environ.get(
-            'WORKER_API_TOKEN_FILE', '/opt/vpngate/data/worker-api-token')
+            'WORKER_API_TOKEN_FILE', '/etc/vpngate-clean/worker-api-token')
         token = ''
         try:
             with open(token_file) as tf:
@@ -82,50 +88,121 @@ def http_get(url, timeout=60):
         if not data:
             raise RuntimeError('worker empty response')
         return data.decode('utf-8', 'ignore')
-    cmd = ['curl','-s','-m',str(timeout),'-A',UA['User-Agent']]
-    cmd.append(url)
-    out = subprocess.run(cmd, capture_output=True, timeout=timeout+10)
+    out = subprocess.run(['curl', '-s', '-m', str(timeout), '-A', UA['User-Agent'], url],
+                         capture_output=True, timeout=timeout + 10)
     if out.returncode != 0 or not out.stdout:
         raise RuntimeError('curl failed rc=%s' % out.returncode)
-    return out.stdout.decode('utf-8','ignore')
+    return out.stdout.decode('utf-8', 'ignore')
 
 
 def num(x):
     try:
-        return float(x)
+        v = float(x)
     except Exception:
         return -1.0
+    return v if math.isfinite(v) else -1.0
+
+
+def assess_clean(rec):
+    """Worker 同公式;记录缺失/异常返回 (None, None, None)。"""
+    if not isinstance(rec, dict):
+        return None, None, None
+    if not isinstance(rec.get('proxy'), bool) or not isinstance(rec.get('hosting'), bool):
+        return None, None, None
+    if not isinstance(rec.get('mobile'), bool):
+        return None, None, None
+    proxy, hosting, mobile = rec['proxy'], rec['hosting'], rec['mobile']
+    kind = str(rec.get('type') or '').lower()
+    org = ' '.join(str(rec.get(k) or '') for k in ('isp', 'org', 'as', 'asname', 'type'))
+    risk = 0
+    if proxy:
+        risk += 45
+    if hosting:
+        risk += 25
+    if kind == 'business':
+        risk += 6
+    if HOSTING_KEYWORDS.search(org):
+        risk += 15
+    if mobile:
+        risk = max(0, risk - 20)
+    if kind == 'isp' and not proxy and not hosting:
+        risk = min(risk, 10)
+    return 100 - max(0, min(100, risk)), proxy, hosting
+
+
+def eligible(row, cc):
+    """严格合格:同一口径供候选/挑选/健康/订阅使用。"""
+    if not cc or (row.get('cc') or '').upper() != cc:
+        return False
+    clean = row.get('clean')
+    if isinstance(clean, bool) or not isinstance(clean, (int, float)):
+        return False
+    if not math.isfinite(clean) or clean != 100:
+        return False
+    if row.get('proxy') is not False or row.get('hosting') is not False:
+        return False
+    if num(row.get('speed')) < MIN_SPEED:
+        return False
+    return True
 
 
 def load_rows():
-    """返回统一结构 [{ip,cc,score,ping,speed,b64,src,risk,clean,proxy,hosting,grade,isp}]。"""
-    # 1) 自建 Worker(带纯净度画像)
+    """统一结构 [{ip,cc,score,ping,speed,b64,src,clean,proxy,hosting,isp,uptime}]。
+    clean/proxy/hosting 未知时为 None,后续一律不合格。"""
     if WORKER:
         try:
             d = json.loads(http_get(WORKER))
             if not d.get('error') and d.get('servers'):
                 rows = []
                 for s in d['servers']:
-                    q = s.get('quality') or {}
-                    rows.append(dict(ip=s['ip'], cc=s.get('countryShort', ''), score=num(s.get('score')),
-                                     ping=num(s.get('ping')), speed=num(s.get('speed')),
-                                     b64=s.get('configDataBase64', ''), src='worker',
-                                     risk=q.get('risk'), clean=q.get('clean'), uptime=num(s.get('uptime')), users=num(s.get('totalUsers')),
-                                     proxy=bool(q.get('proxy')), hosting=bool(q.get('hosting')),
-                                     grade=q.get('grade'), isp=q.get('isp', '')))
+                    q = s.get('quality') if isinstance(s.get('quality'), dict) else {}
+                    rows.append(dict(
+                        ip=s.get('ip', ''), cc=(s.get('countryShort') or '').upper(),
+                        score=num(s.get('score')), ping=num(s.get('ping')),
+                        speed=num(s.get('speed')), b64=s.get('configDataBase64', ''),
+                        src='worker', clean=q.get('clean'),
+                        proxy=q.get('proxy') if isinstance(q.get('proxy'), bool) else None,
+                        hosting=q.get('hosting') if isinstance(q.get('hosting'), bool) else None,
+                        isp=q.get('isp', ''), uptime=num(s.get('uptime'))))
                 log('source=worker count=%d cached=%s' % (len(rows), d.get('cached')))
                 return rows
         except Exception as e:
             log('worker failed, fallback to official: %s' % e)
-    # 2) 官方 CSV 兜底
     text = http_get(OFFICIAL, timeout=180)
     rows = []
     for r in csv.reader(io.StringIO(text)):
         if len(r) == 15 and r[1].count('.') == 3 and len(r[14]) > 1000:
-            rows.append(dict(ip=r[1], cc=r[6], score=num(r[2]), ping=num(r[3]),
-                             speed=num(r[4]), b64=r[14], src='official',
-                             risk=None, clean=None, proxy=False, hosting=False, uptime=num(r[8]), users=num(r[9])))
-    log('source=official count=%d' % len(rows))
+            rows.append(dict(ip=r[1], cc=(r[6] or '').upper(), score=num(r[2]),
+                             ping=num(r[3]), speed=num(r[4]), b64=r[14],
+                             src='official', clean=None, proxy=None, hosting=None,
+                             isp='', uptime=num(r[8])))
+    # 官方 CSV 无画像:ip-api 批量评分,公式与 Worker 一致;查不到即不合格。
+    quality = {}
+    ips = sorted({row['ip'] for row in rows})
+    for i in range(0, len(ips), 100):
+        chunk = ips[i:i + 100]
+        body = json.dumps([{'query': ip} for ip in chunk]).encode()
+        req = urllib.request.Request(
+            'http://ip-api.com/batch?fields=query,countryCode,isp,org,as,asname,type,mobile,proxy,hosting',
+            data=body, headers={'Content-Type': 'application/json',
+                                'User-Agent': 'VPNGateSub/2.1'})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                for rec in json.loads(resp.read().decode('utf-8', 'ignore')):
+                    if rec and rec.get('query'):
+                        quality[rec['query']] = rec
+        except Exception:
+            continue
+    for row in rows:
+        rec = quality.get(row['ip'])
+        if not rec:
+            continue
+        if (rec.get('countryCode') or '').upper() != row['cc']:
+            continue  # 画像国家与候选国家不一致:分数不可信,保持未知
+        clean, proxy, hosting = assess_clean(rec)
+        row.update(clean=clean, proxy=proxy, hosting=hosting,
+                   isp=rec.get('isp') or '')
+    log('source=official count=%d quality=%d' % (len(rows), len(quality)))
     return rows
 
 
@@ -134,87 +211,33 @@ def ovpn_proto_tcp(cfg):
         t = ln.strip().lower()
         if t.startswith('proto '):
             return t.split()[1].startswith('tcp')
-    return True  # 缺省按 tcp 处理
+    return True
 
 
-def rank(rows):
-    pool = []
-    CC = os.environ.get('VPNGATE_CC', 'JP').upper()  # 默认日本; VPNGATE_CC= 空则全球
+def rank(rows, cc=None):
+    cc = bound_cc() if cc is None else cc
+    pool, seen = [], set()
     for r in rows:
-        if CC and (r.get('cc') or '').upper() != CC:
-            continue
-        if r['speed'] and r['speed'] < MIN_SPEED:
+        if r['ip'] in seen or not eligible(r, cc):
             continue
         try:
-            cfg = base64.b64decode(''.join(r['b64'].split())).decode('utf-8', 'ignore')
+            cfg = base64.b64decode(''.join((r.get('b64') or '').split())).decode('utf-8', 'ignore')
         except Exception:
             continue
-        if '<ca>' not in cfg:
-            continue
-        if not ovpn_proto_tcp(cfg):
-            continue
-        r['cfg'] = cfg
-        pool.append(r)
-    clean_first = os.environ.get('VPNGATE_CLEAN', '1') != '0'
-
-    fallback = os.environ.get('BEMBY_FALLBACK', '0') == '1'
-    def key(r):
-        ping = r['ping'] if r['ping'] and r['ping'] > 0 else 99999
-        # Stability first within a purity tier: long-uptime volunteers
-        # (>=30d, >=7d, >=1d buckets) rank ahead of fresh ones.
-        up_days = (r.get('uptime') or 0) / 86400000.0
-        ubucket = 0 if up_days >= 30 else 1 if up_days >= 7 else 2 if up_days >= 1 else 3
-        if clean_first and r.get('risk') is not None:
-            clean = r.get('clean') or 0
-            if clean >= 100 and (not r.get('proxy')) and (not r.get('hosting')):
-                ctier = 0                      # 100分纯净
-            elif (not r.get('proxy')) and (not r.get('hosting')) and clean >= 50:
-                ctier = 1                      # 干净住宅/ISP(非100)
-            elif fallback and clean >= 55 and not r.get('hosting'):
-                ctier = 2                      # Bemby 55分兜底(proxy可接受)
-            elif clean >= 50:
-                ctier = 3                      # 中等
-            else:
-                ctier = 4                      # 高风险, 不做兜底
-            return (ctier, ubucket, -min(up_days, 90), -(r.get('clean') or 0), ping, -r['speed'])
-        official = 0 if r['ip'].startswith(OFFICIAL_PREFIX) else 1
-        return (official, -r['score'], ping, -r['speed'])
-
-    pool.sort(key=key)
-    seen, clean_l, safe_l = set(), [], []
-
-    def is_clean(r):
-        if not clean_first or r.get('risk') is None:
-            return not r['ip'].startswith(OFFICIAL_PREFIX)
-        c = r.get('clean') or 0
-        if os.environ.get('BEMBY_FALLBACK', '0') == '1':
-            return c >= 55 and not r.get('hosting')
-        return (not r.get('proxy')) and (not r.get('hosting')) and c >= 50
-
-    for r in pool:
-        if r['ip'] in seen:
+        if '<ca>' not in cfg or not ovpn_proto_tcp(cfg):
             continue
         seen.add(r['ip'])
-        (clean_l if is_clean(r) else safe_l).append(r)
+        r = dict(r, cfg=cfg)
+        pool.append(r)
 
-    if clean_first:
-        # 前 POOL-2 个给干净节点, 末尾保留 2 个高风险(官方集群,几乎100%可连)最终兜底
-        head_n = max(1, POOL - 2)
-        out = clean_l[:head_n]
-        official_l = [r for r in safe_l if r['ip'].startswith(OFFICIAL_PREFIX)]
-        other_safe = [r for r in safe_l if not r['ip'].startswith(OFFICIAL_PREFIX)]
-        for r in official_l + other_safe:
-            if len(out) >= POOL:
-                break
-            out.append(r)
-        for r in clean_l[head_n:]:          # 干净节点不足时用剩余干净节点补齐
-            if len(out) >= POOL:
-                break
-            out.append(r)
-    else:
-        out = (clean_l + safe_l)[:POOL]
-    return out
+    def key(r):
+        ping = r['ping'] if r['ping'] and r['ping'] > 0 else 99999
+        up_days = max(0.0, (r.get('uptime') or 0) / 86400000.0)
+        ubucket = 0 if up_days >= 30 else 1 if up_days >= 7 else 2 if up_days >= 1 else 3
+        return (ubucket, -min(up_days, 90), ping, -r['speed'], -r['score'])
 
+    pool.sort(key=key)
+    return pool[:POOL]
 
 
 def _atomic_json(path, obj):
@@ -225,88 +248,39 @@ def _atomic_json(path, obj):
     os.replace(tmp, path)
 
 
-def pool_stats(rows, top):
-    """State for the host coordinator's official-style release logic.
-
-    A bound country is considered missing only on a successful Worker
-    observation with zero clean, TCP, speed-eligible candidates.  Official
-    CSV fallback has no purity data and is therefore not a valid missing
-    observation.
-    """
-    cc = os.environ.get('VPNGATE_CC', 'JP').upper()
+def pool_stats(rows, top, cc=None):
+    """协调器释放判定用:valid_observation 只在数据源确实返回了
+    绑定国行且画像可判定时为真;clean_count 是严格合格候选数。"""
+    cc = bound_cc() if cc is None else cc
     source = 'worker' if rows and all(r.get('src') == 'worker' for r in rows) else 'official'
-    bound = [r for r in rows if (r.get('cc') or '').upper() == cc]
-    clean_ips = []
-    usable_ips = []
-    seen_clean, seen_usable = set(), set()
+    bound = [r for r in rows if (r.get('cc') or '').upper() == cc] if cc else []
+    clean_ips, seen = [], set()
     for r in bound:
-        if r.get('speed') and r['speed'] < MIN_SPEED:
+        if r['ip'] in seen or not eligible(r, cc):
             continue
         try:
-            cfg = base64.b64decode(''.join(r['b64'].split())).decode('utf-8', 'ignore')
+            cfg = base64.b64decode(''.join((r.get('b64') or '').split())).decode('utf-8', 'ignore')
         except Exception:
             continue
         if '<ca>' not in cfg or not ovpn_proto_tcp(cfg):
             continue
-        if r['ip'] not in seen_usable:
-            seen_usable.add(r['ip']); usable_ips.append(r['ip'])
-        clean = r.get('clean') or 0
-        fb = os.environ.get('BEMBY_FALLBACK', '0') == '1'
-        if (source == 'worker' and r['ip'] not in seen_clean and not r.get('hosting')
-                and ((clean >= 55) if fb else (clean >= 50 and not r.get('proxy')))):
-            seen_clean.add(r['ip']); clean_ips.append(r['ip'])
+        seen.add(r['ip'])
+        clean_ips.append(r['ip'])
+    judged = sum(1 for r in bound if isinstance(r.get('clean'), (int, float))
+                 and not isinstance(r.get('clean'), bool))
     return {
         'ts': int(time.time()),
         'cc': cc,
         'source': source,
-        'valid_observation': source == 'worker',
+        'valid_observation': bool(cc and bound and judged > 0),
         'total_rows': len(rows),
         'bound_rows': len(bound),
-        'usable_count': len(usable_ips),
+        'usable_count': len(clean_ips),
         'clean_count': len(clean_ips),
         'candidate_count': len(top),
         'candidate_ips': [r['ip'] for r in top],
         'clean_ips': clean_ips,
     }
-
-
-def egress_clean_score():
-    """Current node left the Worker list: score the real egress IP with
-    the same assessQuality formula the Worker uses (ip-api signals)."""
-    try:
-        ip = open('egress.txt').read().strip()
-        parts = ip.split('.')
-        if len(parts) != 4 or not all(x.isdigit() for x in parts):
-            return None
-        url = ('http://ip-api.com/json/' + ip +
-               '?fields=status,countryCode,isp,org,as,asname,type,mobile,proxy,hosting')
-        req = urllib.request.Request(url, headers=UA)
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            r = json.loads(resp.read().decode('utf-8', 'ignore'))
-        if r.get('status') != 'success':
-            return None
-        proxy = r.get('proxy') is True
-        hosting = r.get('hosting') is True
-        mobile = r.get('mobile') is True
-        kind = str(r.get('type') or '').lower()
-        org_text = ' '.join(str(r.get(k) or '') for k in
-                            ('isp', 'org', 'as', 'asname', 'type'))
-        risk = 0
-        if proxy:
-            risk += 45
-        if hosting:
-            risk += 25
-        if kind == 'business':
-            risk += 6
-        if re.search(r'(vpn|proxy|softether|hosting|datacenter|data.?center|cloud|vps|colocation|m247|digitalocean|ovh|hetzner|choopa|vultr|linode|amazon|aws|google|microsoft|azure|oracle|alibaba|tencent|quadranet|reliablesite|psychz|netcup|contabo|leaseweb|nforce|server|servers?)', org_text, re.I):
-            risk += 15
-        if mobile:
-            risk = max(0, risk - 20)
-        if kind == 'isp' and not proxy and not hosting:
-            risk = min(risk, 10)
-        return 100 - max(0, min(100, risk))
-    except Exception:
-        return None
 
 
 def write_pool(top):
@@ -321,8 +295,8 @@ def write_pool(top):
                 cf.write(r['cfg'])
             isp = (r.get('isp') or '').replace('\t', ' ').replace('\n', ' ')
             out.write('%d\t%s\t%s\t%s\t%s\t%s/%s\t%s\t%s\t%.2f\n'
-                      % (i, r['ip'], r['cc'], int(r['score']), int(r['speed']), WORKDIR, fn, int(r.get('clean') or 0), isp, (r.get('uptime') or 0) / 86400000.0))
-
+                      % (i, r['ip'], r['cc'], int(r['score']), int(r['speed']),
+                         WORKDIR, fn, 100, isp, (r.get('uptime') or 0) / 86400000.0))
     os.replace('candidates.tsv.tmp', 'candidates.tsv')
 
 
@@ -336,54 +310,37 @@ def current_remote():
     return None
 
 
-def apply_top(top, rows=None, force_switch=False):
-    # 定时刷新只维护候选池与 idx,绝不主动重连;仅 --switch-top 时切到实时榜首
+def apply_top(top):
     cur = current_remote()
     top_ips = [r['ip'] for r in top]
     new_idx = top_ips.index(cur) if cur in top_ips else 0
     with open('current.idx', 'w') as f:
         f.write('%d' % new_idx)
-    # score-sync: refresh score.txt from Worker clean score even when the
-    # current node fell out of the candidate pool (official fallback has
-    # clean=None and must not overwrite the last real score).
-    _score_row = top[new_idx] if cur in top_ips else next(
-        (r for r in (rows or []) if r.get('ip') == cur), None)
-    _clean = _score_row.get('clean') if _score_row is not None else None
-    if _clean is None:
-        _clean = egress_clean_score()
-    if _clean is not None:
-        with open('score.txt', 'w') as f:
-            f.write('%d' % int(_clean))
-    best = top[0]
-    qtag = ('clean=%s/risk=%s' % (best.get('clean'), best.get('risk'))) if best.get('risk') is not None else 'quality=n/a'
-    with open('current-best.txt', 'w') as f:
-        f.write('best=%s score=%d ping=%s speed=%.1fMbps %s isp=%s cur=%s\n' % (
-            best['ip'], best['score'], best['ping'], best['speed'] / 1e6, qtag, best.get('isp', ''), cur))
-    if force_switch:
-        target = best['ip']
-        if cur == target:
-            log('SWITCH skipped: already on best %s' % cur)
-            return
-        subprocess.run([os.path.join(WORKDIR, 'build_running.sh')], check=True)
-        subprocess.run(['bash','-c','pkill -f '+shlex.quote('openvpn --config '+os.path.join(WORKDIR,'running.ovpn'))+'; sleep 2; nohup openvpn --config '+shlex.quote(os.path.join(WORKDIR,'running.ovpn'))+' >>openvpn.log 2>&1 &'], check=False)
-        log('SWITCH(FORCE) %s -> %s (best score=%d ping=%s speed=%.1fMbps)'
-            % (cur, target, best['score'], best['ping'], best['speed'] / 1e6))
-    else:
-        where = ('rank #%d' % (new_idx + 1)) if cur in top_ips else 'out-of-pool(keep until unhealthy)'
-        log('KEEP %s (%s, best=%s) pool refreshed %d, no proactive reconnect'
-            % (cur, where, best['ip'], len(top)))
+    if top:
+        best = top[0]
+        with open('current-best.txt', 'w') as f:
+            f.write('best=%s score=%d ping=%s speed=%.1fMbps clean=100 isp=%s cur=%s\n' % (
+                best['ip'], best['score'], best['ping'], best['speed'] / 1e6,
+                best.get('isp', ''), cur))
+    where = ('rank #%d' % (new_idx + 1)) if cur in top_ips else 'out-of-pool(keep until unhealthy)'
+    log('KEEP %s (%s) strict pool refreshed %d, no proactive reconnect'
+        % (cur, where, len(top)))
 
 
 if __name__ == '__main__':
-    force = '--switch-top' in sys.argv
-    # Serialize refreshes with pick_strict/coordinator-triggered refreshes.
-    _lock = open('/tmp/vpngate-refresh.lock', 'w')
+    _lock = open(os.path.join(WORKDIR, '.refresh.lock'), 'w')
     fcntl.flock(_lock, fcntl.LOCK_EX)
+    cc = bound_cc()
+    if not cc:
+        log('VPNGATE_CC missing/invalid: fail-closed, candidate pool cleared')
+        write_pool([])
+        _atomic_json('pool-state.json', pool_stats([], [], cc=''))
+        sys.exit(2)
     rows = load_rows()
-    top = rank(rows)
-    _atomic_json('pool-state.json', pool_stats(rows, top))
-    if not top:
-        log('no usable candidates, keep current')
-        sys.exit(0)
+    top = rank(rows, cc)
+    _atomic_json('pool-state.json', pool_stats(rows, top, cc))
     write_pool(top)
-    apply_top(top, rows, force_switch=force)
+    if not top:
+        log('no strict 100-point candidates for %s, keep current tunnel' % cc)
+        sys.exit(0)
+    apply_top(top)

@@ -1,25 +1,19 @@
-# 运行时产物 / 私有配置，勿提交
-vps-relay/vpngate.env
+# 运行时产物 / 私有配置,勿提交
 *.log
 __pycache__/
 *.pyc
 nodes/
-multi/
 *.ovpn
 candidates.tsv
 current.idx
 current-best.txt
 running.ovpn
-fail.count
-dirty.count
-tried.count
-cand.mtime
+last-pick-attempt.ts
 last-switch.ts
-exit-scam.txt
-release
 slot-map.json
-skip-until.json
-missing-grace.json
+slots.json
+coordinator-state.json
 .DS_Store
 node_modules/
 .wrangler/
+wrangler.toml
